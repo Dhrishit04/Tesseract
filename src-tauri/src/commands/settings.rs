@@ -12,7 +12,6 @@ pub struct VoiceSettings {
     pub voice_enabled: bool,
     pub wake_word: String,
     pub wake_word_enabled: bool,
-    pub porcupine_access_key: String,
     pub stt_model: String,
     pub stt_language: String,
     pub tts_engine: String,
@@ -52,9 +51,8 @@ impl Default for VoiceSettings {
     fn default() -> Self {
         Self {
             voice_enabled: false,
-            wake_word: "jarvis".to_string(),
+            wake_word: "hey_jarvis".to_string(),
             wake_word_enabled: false,
-            porcupine_access_key: "".to_string(),
             stt_model: "tiny".to_string(),
             stt_language: "en".to_string(),
             tts_engine: "piper".to_string(),
@@ -216,7 +214,7 @@ mod tests {
         assert_eq!(settings.openrouter_api_key, "sk-test");
         assert_eq!(settings.default_model, "anthropic/claude-3.5-sonnet");
         assert_eq!(settings.automation.browser_timeout, 30000);
-        assert_eq!(settings.voice.wake_word, "jarvis");
+        assert_eq!(settings.voice.wake_word, "hey_jarvis");
     }
 
     #[test]

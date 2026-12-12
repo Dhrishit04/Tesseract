@@ -4,7 +4,7 @@ import asyncio
 import html
 import json
 import logging
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import AsyncGenerator, Literal, Optional
@@ -19,7 +19,7 @@ from chat_store import derive_title, get_chat_store
 from auth.chatgpt import CALLBACK_PATH, get_chatgpt_account
 from automation.orchestrator import get_automation_orchestrator
 from llm.approval_reply import classify_reply
-from llm.chat_loop import ChatLoopError, complete_chat, stream_chat
+from llm.chat_loop import stream_chat
 from llm.openrouter import DEFAULT_MODEL, OpenRouterClient
 from llm.providers import (
     KEY_PROVIDERS, PROVIDER_NAMES, connected_providers, get_provider_client, model_ref, parse_model,
@@ -31,6 +31,8 @@ from secret_store import SecretStoreError, delete_secret, get_secret, migrate_pl
 from settings_store import load_settings, save_settings, update_section
 from skills.registry import get_registry
 from voice import get_pipeline, get_stt_skill, get_tts_skill, get_wake_word_skill
+from voice.approvals import answer_by_voice
+from voice.microphones import list_microphones
 from voice.wake_word import VOICE_DEPS_AVAILABLE
 
 logger = logging.getLogger(__name__)
@@ -102,6 +104,14 @@ def _result(result) -> dict:
 
 # --- Startup ---------------------------------------------------------------
 
+# Follow-ups like "now add a chart" need the turn before. Kept for this run of the app only.
+_voice_history: list[dict] = []
+VOICE_HISTORY_MESSAGES = 20
+_voice_sync_tasks: set[asyncio.Task] = set()
+_voice_start_error = ""
+SPOKEN_STYLE = "This conversation is spoken aloud. Answer briefly in plain sentences, with no lists, markdown or code."
+
+
 def _voice_skills(settings: Optional[dict] = None):
     """Return the wake word, STT and TTS skills configured from current settings."""
     settings = settings if settings is not None else load_settings()
@@ -116,15 +126,55 @@ def _voice_skills(settings: Optional[dict] = None):
 
 
 async def _voice_llm_handler(text: str) -> str:
-    """Send a spoken request to the LLM (with tools) and return the full response."""
+    """Send a spoken request to the LLM (with tools) and return the full response, asking aloud before any change."""
     model = load_settings().get("default_model") or DEFAULT_MODEL
     client, model_id = client_for(model)
     if client is None:
         return _no_connection_message(model)
-    try:
-        return await complete_chat(client, get_skill_registry(), [*_system_message(), {"role": "user", "content": text}], model_id)
-    except ChatLoopError as exc:
-        return f"Error: {exc}"
+    question = {"role": "user", "content": text}
+    conversation = [*_system_message(), {"role": "system", "content": SPOKEN_STYLE}, *_voice_history, question]
+    answer: list[str] = []
+    broker = get_broker()
+    async with aclosing(stream_chat(client, get_skill_registry(), conversation, model_id, approvals=broker, model_ref=model)) as events:
+        async for event in events:
+            if event.get("error"):
+                return f"Error: {event.get('message', 'the model failed')}"
+            if event.get("content"):
+                answer.append(event["content"])
+            if "approval" in event:
+                # Answered before the stream resumes, so its wait finds the decision already made.
+                await answer_by_voice(get_pipeline(), broker, event["approval"]["id"], client, model_id)
+    reply = "".join(answer)
+    _voice_history.extend([question, {"role": "assistant", "content": reply}])
+    del _voice_history[:-VOICE_HISTORY_MESSAGES]
+    return reply
+
+
+def _voice_wanted() -> bool:
+    voice = load_settings().get("voice", {})
+    return bool(VOICE_DEPS_AVAILABLE and voice.get("voice_enabled") and voice.get("wake_word_enabled"))
+
+
+async def _sync_voice_pipeline() -> None:
+    """Keep the microphone in step with Settings: on while the wake word is switched on, off otherwise."""
+    global _voice_start_error
+    pipeline = get_pipeline()
+    if pipeline.is_processing:
+        return
+    wanted = _voice_wanted()
+    if pipeline.is_running and (not wanted or get_wake_word_skill()._rebuild_pending):
+        await pipeline.stop()
+        _voice_skills()
+    if wanted and not pipeline.is_running:
+        result = await pipeline.start()
+        _voice_start_error = result.error if not result.success else ""
+
+
+def _sync_voice_soon() -> None:
+    """In the background, because the first start can download models."""
+    task = asyncio.create_task(_sync_voice_pipeline())
+    _voice_sync_tasks.add(task)
+    task.add_done_callback(_voice_sync_tasks.discard)
 
 
 async def _init_voice(settings: dict) -> None:
@@ -132,7 +182,6 @@ async def _init_voice(settings: dict) -> None:
         logger.warning("Voice dependencies not available. Install with: pip install -e '.[voice]'")
         return
     wake_word_skill, stt_skill, tts_skill = _voice_skills(settings)
-    await tts_skill.initialize()
     pipeline = get_pipeline()
     pipeline.set_components(wake_word_skill, stt_skill, tts_skill)
     pipeline.set_llm_handler(_voice_llm_handler)
@@ -151,6 +200,7 @@ async def lifespan(_app: FastAPI):
         # Loading may refresh an expired token over the network; never hold up startup for it.
         background.append(asyncio.create_task(asyncio.to_thread(oauth.load_credentials)))
     await _init_voice(settings)
+    _sync_voice_soon()
     yield
     orchestrator = get_automation_orchestrator()
     if orchestrator.web_active:
@@ -221,6 +271,9 @@ def _system_message() -> list[dict]:
                  "Use these exact paths and never guess a path from their name. "
                  f"Your file tools can reach {LEVELS[access_level()]}, but never ~/.tesseract. "
                  "If a location is refused, tell them it can be changed in Settings > Permissions.")
+    facts.append("When you operate an app and a step fails, read the error and try another way before giving up: find_elements, "
+                 "a screenshot with from_screenshot coordinates, or keyboard shortcuts. Say a task can't be done only after those failed, "
+                 "and report only what you actually did and saw.")
     return [{"role": "system", "content": " ".join(facts)}]
 
 
@@ -441,21 +494,23 @@ def _apply_settings(settings: dict) -> None:
 
 
 @app.put("/settings")
-def replace_settings(settings: dict):
+async def replace_settings(settings: dict):
     """Save settings from the UI (merging into existing sections) and apply them."""
     merged = load_settings()
     for key, value in settings.items():
         current = merged.get(key)
         merged[key] = {**current, **value} if isinstance(current, dict) and isinstance(value, dict) else value
     save_settings(merged)
-    _apply_settings(merged)
+    await asyncio.to_thread(_apply_settings, merged)
+    _sync_voice_soon()
     return {"success": True}
 
 
 @app.post("/settings/reload")
-def reload_settings():
+async def reload_settings():
     """Re-read the settings file after the desktop app wrote it."""
-    _apply_settings(load_settings())
+    await asyncio.to_thread(_apply_settings, load_settings())
+    _sync_voice_soon()
     return {"success": True}
 
 
@@ -593,16 +648,24 @@ def voice_status():
         "stt": stt_skill.get_status(),
         "tts": tts_skill.get_status(),
         "pipeline": get_pipeline().get_status(),
+        "start_error": _voice_start_error,
         "enabled": settings.get("voice", {}).get("voice_enabled", False),
         "deps_available": VOICE_DEPS_AVAILABLE,
     }
+
+
+@app.get("/voice/microphones")
+def voice_microphones():
+    """The microphones Settings can choose from."""
+    return {"microphones": list_microphones()}
 
 
 @app.post("/voice/stt/start")
 async def stt_start_recording():
     """Start recording for STT."""
     _, stt_skill, _ = _voice_skills()
-    return _result(await stt_skill.start_recording())
+    # Dictation ends on the Stop button, so a pause to think doesn't lose the text.
+    return _result(await stt_skill.start_recording(auto_stop=False))
 
 
 @app.post("/voice/stt/stop")

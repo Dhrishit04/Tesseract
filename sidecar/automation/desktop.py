@@ -11,11 +11,15 @@ from typing import Any, Optional
 from PIL import Image, ImageGrab
 import io
 
+from llm.images import MAX_SIDE
+
 # Try to import Windows UIA automation
+# pywinauto must load before pyautogui: the first one sets the process's DPI mode for good, and pyautogui's
+# puts window positions and screenshots out of step on a screen with a different scale.
 try:
     import pywinauto
     from pywinauto import Desktop, Application
-    from pywinauto.findwindows import ElementNotFoundError
+    from pywinauto.findwindows import ElementAmbiguousError, ElementNotFoundError
     from pywinauto.keyboard import send_keys
     PYWINAUTO_AVAILABLE = True
 except ImportError:
@@ -23,6 +27,7 @@ except ImportError:
     pywinauto = None
     Desktop = None
     Application = None
+    ElementAmbiguousError = Exception
     ElementNotFoundError = Exception
     send_keys = None
 
@@ -47,11 +52,20 @@ logger = logging.getLogger(__name__)
 PYWINAUTO_MISSING = "pywinauto not available"
 NO_WINDOW_SELECTED = "No window selected. Call find_window first."
 NO_CRITERIA = "At least one search criterion required"
+OWN_WINDOW = "That is Tesseract's own window, which it never operates."
 FOCUS_CHECKS = 5
 FOCUS_CHECK_DELAY = 0.1
+TYPE_PAUSE = 0.01  # the default of 0.05 a key makes a page of text take over a minute
+WHEEL_NOTCH = 120  # one click of the wheel to Windows; pyautogui passes amounts through as they are
+MAX_FOUND_ELEMENTS = 50
+TESSERACT_WINDOW = ("Tauri Window", "Tesseract AI Agent")
 KEY_ALIASES = {"control": "ctrl", "windows": "win", "winleft": "win", "winright": "win", "escape": "esc", "return": "enter", "pageup": "pgup", "pagedown": "pgdn", "del": "delete", "plus": "+"}
 # These belong to the owner: the secure attention sequence and locking the screen.
 REFUSED_KEYS = ({"ctrl", "alt", "delete"}, {"win", "l"})
+
+
+class AmbiguousElement(Exception):
+    """More than one element fits, so acting on one would be a guess."""
 
 
 def parse_keys(keys: str) -> list[list[str]]:
@@ -79,6 +93,49 @@ def owns_point(handle: int, x: int, y: int) -> bool:
     user32.WindowFromPoint.argtypes = [wintypes.POINT]
     root_owner = 3  # GA_ROOTOWNER
     return user32.GetAncestor(user32.WindowFromPoint(wintypes.POINT(x, y)), root_owner) == user32.GetAncestor(handle, root_owner)
+
+
+def _window_title(handle: int) -> str:
+    title = __import__("ctypes").create_unicode_buffer(256)
+    __import__("ctypes").windll.user32.GetWindowTextW(handle, title, 256)
+    return title.value
+
+
+def window_at(x: int, y: int) -> str:
+    """Title of the window showing at this screen point."""
+    if os.name != "nt":
+        return ""
+    ctypes = __import__("ctypes")
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    return _window_title(user32.GetAncestor(user32.WindowFromPoint(wintypes.POINT(x, y)), 3))  # GA_ROOTOWNER
+
+
+def is_tesseract(handle: int) -> bool:
+    """True for Tesseract's own window, where a click could press Allow on the model's own approval card."""
+    if os.name != "nt":
+        return False
+    ctypes = __import__("ctypes")
+    user32 = ctypes.windll.user32
+    root = user32.GetAncestor(handle, 3)  # GA_ROOTOWNER
+    class_name = ctypes.create_unicode_buffer(64)
+    user32.GetClassNameW(root, class_name, 64)
+    return (class_name.value, _window_title(root)) == TESSERACT_WINDOW
+
+
+def _virtual_origin() -> tuple[int, int]:
+    """Top-left of the whole desktop, which goes negative when a screen sits left of the main one."""
+    if os.name != "nt":
+        return 0, 0
+    metrics = __import__("ctypes").windll.user32.GetSystemMetrics
+    return metrics(76), metrics(77)  # SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN
+
+
+def _grab(bbox: tuple[int, int, int, int] = None) -> tuple[Any, tuple[int, int]]:
+    """A picture and its screen position. Without all_screens, anything off the main screen comes back black."""
+    return ImageGrab.grab(bbox=bbox, all_screens=True), (bbox[0], bbox[1]) if bbox else _virtual_origin()
 
 
 def window_exists(handle: int) -> bool:
@@ -152,6 +209,7 @@ class DesktopAutomation:
         self._app: Optional[Any] = None
         self._current_window: Optional[Any] = None
         self._window_handle: Optional[int] = None
+        self._shot: Optional[tuple[int, int, float]] = None  # left, top and shrink of the last screenshot
 
     def find_window(self, title: str, class_name: str = None, process_name: str = None) -> dict[str, Any]:
         """Find and optionally activate a window by title, class, or process name."""
@@ -180,6 +238,7 @@ class DesktopAutomation:
                     windows.extend(Desktop(backend="uia").windows(**{**criteria, "process": process_id}))
             else:
                 windows = Desktop(backend="uia").windows(**criteria)
+            windows = [window for window in windows if not is_tesseract(window.handle)]
             if not windows:
                 return {"success": False, "error": f"No window found matching criteria: {criteria}"}
 
@@ -237,6 +296,8 @@ class DesktopAutomation:
         target = self._window_handle
         if target is None:
             return None
+        if is_tesseract(target):
+            return OWN_WINDOW
         if not window_exists(target):
             return "That window has closed, so nothing was sent. Find it again first."
         if is_in_front(target):
@@ -260,8 +321,18 @@ class DesktopAutomation:
         if self._window_handle is None:
             return NO_WINDOW_SELECTED
         if not owns_point(self._window_handle, *coordinates):
-            return "Another window is covering that point, so nothing was sent."
+            return (f"That point shows '{window_at(*coordinates)}', not the chosen window, so nothing was sent. "
+                    "Bring the window forward, or set from_screenshot if the point came from a screenshot.")
         return None
+
+    def _screen_point(self, coordinates: Optional[tuple[int, int]], from_screenshot: bool) -> Optional[tuple[int, int]]:
+        """The model sees a window cropped and shrunk, so a point in that picture is not a point on screen."""
+        if not (coordinates and from_screenshot):
+            return coordinates
+        if self._shot is None:
+            raise ValueError("Take a screenshot first, because from_screenshot points are read from it.")
+        left, top, shrink = self._shot
+        return round(left + coordinates[0] * shrink), round(top + coordinates[1] * shrink)
 
     @staticmethod
     def _escaped(text: str) -> str:
@@ -302,7 +373,12 @@ class DesktopAutomation:
             if element is None:
                 return {"success": False, "error": f"Element not found: {name}"}
             rect = element.rectangle()
-            pyautogui.scroll(amount, (rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+            middle = (rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2
+            problem = self._point_problem(middle)
+            if problem:
+                return {"success": False, "error": problem}
+            pyautogui.moveTo(*middle)  # the wheel acts wherever the pointer is
+            pyautogui.scroll(amount * WHEEL_NOTCH)
             return {"success": True, "amount": amount}
         except Exception as e:
             logger.exception("Error scrolling")
@@ -315,6 +391,8 @@ class DesktopAutomation:
                 return {"success": True, "found": False}
             if name and self._find_element(self._element_criteria(name)) is None:
                 return {"success": True, "found": False}
+            return {"success": True, "found": True}
+        except AmbiguousElement:
             return {"success": True, "found": True}
         except Exception as e:
             logger.exception("Error checking the window")
@@ -345,6 +423,8 @@ class DesktopAutomation:
             hwnd = handle or self._window_handle
             if not hwnd:
                 return {"success": False, "error": "No window handle specified"}
+            if is_tesseract(hwnd):
+                return {"success": False, "error": OWN_WINDOW}
 
             window = Desktop(backend="uia").window(handle=hwnd)
             window.set_focus()
@@ -415,18 +495,42 @@ class DesktopAutomation:
         """Return the UIA element for criteria, or None when accessibility can't see it."""
         if not (PYWINAUTO_AVAILABLE and self._current_window and criteria):
             return None
+        name = criteria.get("title")
+        searches = [criteria] + ([{**criteria, "title": None, "title_re": f"(?i).*{re.escape(name)}.*"}] if name else [])
         try:
-            element = self._current_window.child_window(**criteria)
-            return element if element.exists() else None
+            for search in searches:
+                element = self._current_window.child_window(**{key: value for key, value in search.items() if value is not None})
+                if element.exists():
+                    element.wrapper_object()  # raises when several fit, which a click would only do later
+                    return element
+            return None
+        except ElementAmbiguousError:
+            raise AmbiguousElement(f"More than one element matches {criteria}. Use find_elements, then click its coordinates.") from None
         except ElementNotFoundError:
             return None
+
+    def find_elements(self, name: str = None, control_type: str = None) -> dict[str, Any]:
+        """Elements anywhere in the window whose name contains the text, however deep they sit."""
+        if not PYWINAUTO_AVAILABLE:
+            return {"success": False, "error": PYWINAUTO_MISSING}
+        if not self._current_window:
+            return {"success": False, "error": NO_WINDOW_SELECTED}
+        found = []
+        wanted = (name or "").casefold()
+        for element in self._current_window.wrapper_object().descendants(**({"control_type": control_type} if control_type else {})):
+            if wanted not in element.window_text().casefold():
+                continue
+            if len(found) == MAX_FOUND_ELEMENTS:
+                return {"success": True, "elements": found, "truncated": True}
+            found.append(self._describe_element(element).to_dict())
+        return {"success": True, "elements": found, "truncated": False}
 
     def _capture_target(self) -> tuple[Any, tuple[int, int]]:
         """Capture the current window (or whole screen) and its screen origin."""
         if self._current_window is not None:
             rect = self._current_window.rectangle()
-            return ImageGrab.grab(bbox=(rect.left, rect.top, rect.right, rect.bottom)), (rect.left, rect.top)
-        return ImageGrab.grab(), (0, 0)
+            return _grab((rect.left, rect.top, rect.right, rect.bottom))
+        return _grab()
 
     @staticmethod
     def _guidance(reason: str, action: str) -> dict[str, Any]:
@@ -473,12 +577,13 @@ class DesktopAutomation:
         return None
 
     def click_element(self, name: str = None, control_type: str = None, automation_id: str = None,
-                      coordinates: tuple[int, int] = None, handle: int = None) -> dict[str, Any]:
+                      coordinates: tuple[int, int] = None, handle: int = None, from_screenshot: bool = False) -> dict[str, Any]:
         """Click by coordinates, then accessibility lookup, then OCR text location, then guidance."""
         if not PYWINAUTO_AVAILABLE and not PYAUTOGUI_AVAILABLE:
             return {"success": False, "error": "No automation backend available (need pywinauto or pyautogui)"}
 
         try:
+            coordinates = self._screen_point(coordinates, from_screenshot)
             problem = self._point_problem(coordinates, handle) if coordinates else self._target_problem(handle)
             if problem:
                 return {"success": False, "error": problem}
@@ -494,6 +599,10 @@ class DesktopAutomation:
 
             element = self._find_element(criteria)
             if element is not None:
+                rect = element.rectangle()
+                problem = self._point_problem(((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2))
+                if problem:
+                    return {"success": False, "error": problem}
                 element.click_input()
                 return {"success": True, "method": "pywinauto", "criteria": criteria}
 
@@ -503,6 +612,9 @@ class DesktopAutomation:
             if self.ocr_enabled and name and PYAUTOGUI_AVAILABLE:
                 location = self._ocr_locate(name)
                 if location:
+                    problem = self._point_problem(location)
+                    if problem:
+                        return {"success": False, "error": problem}
                     pyautogui.click(*location)
                     return {"success": True, "method": "ocr", "coordinates": location, "note": reason}
                 reason = f"{reason}; OCR did not find the text '{name}' either"
@@ -512,13 +624,20 @@ class DesktopAutomation:
             logger.exception("Error clicking element")
             return {"success": False, "error": str(e)}
 
-    def type_text(self, text: str, name: str = None, control_type: str = None,
-                  automation_id: str = None, coordinates: tuple[int, int] = None, handle: int = None) -> dict[str, Any]:
-        """Type text into a UI element."""
+    def _send_text(self, text: str) -> dict[str, Any]:
+        if send_keys is None:
+            return {"success": False, "error": PYWINAUTO_MISSING}
+        send_keys(self._escaped(text), pause=TYPE_PAUSE, with_spaces=True, with_tabs=True, with_newlines=True)
+        return {"success": True, "method": "pywinauto", "text": text}
+
+    def type_text(self, text: str, name: str = None, control_type: str = None, automation_id: str = None,
+                  coordinates: tuple[int, int] = None, handle: int = None, from_screenshot: bool = False) -> dict[str, Any]:
+        """Type into a UI element, at a point, or with neither wherever the window's cursor already is."""
         if not PYWINAUTO_AVAILABLE and not PYAUTOGUI_AVAILABLE:
             return {"success": False, "error": "No automation backend available"}
 
         try:
+            coordinates = self._screen_point(coordinates, from_screenshot)
             problem = self._point_problem(coordinates, handle) if coordinates else self._target_problem(handle)
             if problem:
                 return {"success": False, "error": problem}
@@ -532,17 +651,14 @@ class DesktopAutomation:
                 problem = self._target_problem()
                 if problem:
                     return {"success": False, "error": problem}
-                if send_keys is None:
-                    return {"success": False, "error": PYWINAUTO_MISSING}
-                send_keys(self._escaped(text), with_spaces=True, with_tabs=True, with_newlines=True)
-                return {"success": True, "method": "pywinauto", "text": text}
+                return self._send_text(text)
 
             if not self._current_window:
                 return {"success": False, "error": NO_WINDOW_SELECTED}
 
             criteria = self._element_criteria(name, control_type, automation_id)
             if not criteria:
-                return {"success": False, "error": NO_CRITERIA}
+                return self._send_text(text)
 
             element = self._find_element(criteria)
             if element is None:
@@ -553,7 +669,7 @@ class DesktopAutomation:
             if callable(set_edit_text):
                 set_edit_text(text)
             else:
-                element.type_keys(self._escaped(text), with_spaces=True, with_tabs=True, with_newlines=True)
+                element.type_keys(self._escaped(text), pause=TYPE_PAUSE, with_spaces=True, with_tabs=True, with_newlines=True)
             return {"success": True, "method": "pywinauto", "text": text}
 
         except Exception as e:
@@ -592,18 +708,19 @@ class DesktopAutomation:
         """Take a screenshot of the screen, window, or region."""
         try:
             if full_screen:
-                img = ImageGrab.grab()
+                img, origin = _grab()
             elif region:
-                img = ImageGrab.grab(bbox=region)
+                img, origin = _grab(region)
             elif self._current_window and PYWINAUTO_AVAILABLE:
                 # Approving the screenshot puts Tesseract in front, and the crop would show that instead.
                 problem = self._target_problem()
                 if problem:
                     return {"success": False, "error": problem}
                 rect = self._current_window.rectangle()
-                img = ImageGrab.grab(bbox=(rect.left, rect.top, rect.right, rect.bottom))
+                img, origin = _grab((rect.left, rect.top, rect.right, rect.bottom))
             else:
-                img = ImageGrab.grab()
+                img, origin = _grab()
+            self._shot = (*origin, max(1.0, max(img.size) / MAX_SIDE))
 
             # Convert to base64
             buffered = io.BytesIO()
@@ -616,6 +733,7 @@ class DesktopAutomation:
                 "width": img.width,
                 "height": img.height,
                 "region": region,
+                "note": "To click or type at something in this picture, pass its pixel as coordinates with from_screenshot true.",
             }
 
         except Exception as e:
@@ -633,12 +751,9 @@ class DesktopAutomation:
                 img_data = base64.b64decode(image_base64)
                 img = Image.open(io.BytesIO(img_data))
             elif region:
-                img = ImageGrab.grab(bbox=region)
-            elif self._current_window and PYWINAUTO_AVAILABLE:
-                rect = self._current_window.rectangle()
-                img = ImageGrab.grab(bbox=(rect.left, rect.top, rect.right, rect.bottom))
+                img, _ = _grab(region)
             else:
-                img = ImageGrab.grab()
+                img, _ = self._capture_target()
 
             # Run OCR
             text = pytesseract.image_to_string(img)
@@ -657,6 +772,8 @@ class DesktopAutomation:
             hwnd = handle or self._window_handle
             if not hwnd:
                 return {"success": False, "error": "No window handle specified"}
+            if is_tesseract(hwnd):
+                return {"success": False, "error": OWN_WINDOW}
 
             # Use win32gui to resize the window directly
             try:

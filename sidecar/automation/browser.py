@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Optional
 if TYPE_CHECKING:
     from playwright.async_api import Browser, BrowserContext, Page
 
+PAGE_CHARACTERS = 10000
 PLAYWRIGHT_MISSING = (
     'Web automation needs Playwright. Run: pip install -e ".[automation]" && python -m playwright install chromium'
 )
@@ -101,12 +102,19 @@ class WebAutomation:
         img = await self._page.screenshot(full_page=full_page)
         return {"image_base64": base64.b64encode(img).decode(), "full_page": full_page}
 
-    async def get_page_content(self) -> dict[str, Any]:
-        """Get DOM text snapshot for LLM analysis."""
+    async def get_page_content(self, offset: int = 0) -> dict[str, Any]:
+        """Get a piece of the DOM text for LLM analysis, starting at offset."""
         if not self._page:
             raise RuntimeError("Browser not started.")
         content = await self._page.evaluate("() => document.body.innerText")
-        return {"content": content[:10000], "url": self._page.url, "title": await self._page.title()}
+        end = offset + PAGE_CHARACTERS
+        return {
+            "content": content[offset:end],
+            "total_characters": len(content),
+            "next_offset": end if end < len(content) else None,
+            "url": self._page.url,
+            "title": await self._page.title(),
+        }
 
     async def wait_for(self, selector: str, state: str = "visible") -> dict[str, Any]:
         """Wait for element to appear."""

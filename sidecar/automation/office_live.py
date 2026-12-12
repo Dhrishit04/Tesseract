@@ -4,8 +4,9 @@ Nothing here calls Quit or Close: the apps and documents belong to the owner. No
 live_save is called, so changes stay on the open copy until then.
 """
 
+import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 try:
     import pythoncom
@@ -29,15 +30,28 @@ FORCE_DISABLE_MACROS = 3
 
 MAX_READ_ROWS = 2000
 MAX_READ_CHARACTERS = 200_000
-MAX_WORD_FIND = 255  # Word's own limit for Find and its replacement
+# Word's Find stops at 255 characters, and a caret or new line takes two, so longer text is found by its start.
+WORD_FIND_START = 120
 
 XL_DATABASE = 1
 XL_ROW_FIELD = 1
 XL_COLUMN_FIELD = 2
 PIVOT_FUNCTIONS = {"sum": -4157, "count": -4112, "average": -4106, "max": -4136, "min": -4139}
-WD_FIND_CONTINUE = 1
-WD_REPLACE_ALL = 2
+WD_FIND_STOP = 0
+WD_COLLAPSE_END = 0
+WD_ALIGN = {"left": 0, "center": 1, "right": 2, "justify": 3}
+XL_ALIGN = {"left": -4131, "center": -4108, "right": -4152}
 PP_TITLE_AND_CONTENT = 2
+CHART_TYPES = {"column": 51, "bar": 57, "line": 4, "pie": 5, "area": 1, "scatter": -4169}
+CHART_WIDTH = 480
+CHART_HEIGHT = 288
+DEFAULT_CHART_STYLE = -1
+FONT_FIELDS = {"bold": "Bold", "italic": "Italic", "size": "Size", "font": "Name"}
+# Off and on for Font.Underline, which each app numbers its own way.
+WORD_UNDERLINE = (0, 1)
+EXCEL_UNDERLINE = (-4142, 2)
+WORD_FORMAT = {*FONT_FIELDS, "underline", "color", "align", "style"}
+EXCEL_FORMAT = {*FONT_FIELDS, "underline", "color", "fill", "number_format", "align", "autofit"}
 
 
 def run(operation: str, *args: Any, **kwargs: Any) -> dict:
@@ -64,22 +78,24 @@ def _plain_message(error: Any) -> str:
     return BUSY_MESSAGE if code in BUSY_CODES else f"Office refused that: {text}"
 
 
-def _connect(kind: str) -> Any:
-    """The running app, or a new visible one when none is running."""
+def _connect(kind: str, start: bool = True) -> Any:
+    """The running app, or with start a new visible one when none is running."""
     import win32com.client
 
     try:
         return win32com.client.GetActiveObject(PROG_IDS[kind])
     except pythoncom.com_error:
+        if not start:
+            raise OfficeAutomationError(f"{kind.capitalize()} isn't open. Open the document with office.live_open first.") from None
         app = win32com.client.Dispatch(PROG_IDS[kind])
         app.Visible = True
         return app
 
 
-def _app(kind: str) -> Any:
+def _app(kind: str, start: bool = True) -> Any:
     if kind not in PROG_IDS:
         raise OfficeAutomationError(f"Unknown Office app: {kind}. Use excel, word or powerpoint.")
-    return _connect(kind)
+    return _connect(kind, start)
 
 
 def _is_local_path(name: str) -> bool:
@@ -122,7 +138,26 @@ def _open_file(app: Any, kind: str, reference: str) -> Any:
         app.AutomationSecurity = previous
 
 
-def _document(app: Any, kind: str, reference: str | None) -> Any:
+def _in_another_instance(reference: str) -> Any:
+    """A document open in a second Excel or Word, which only the system's table of running objects can reach."""
+    import win32com.client
+
+    wanted = Path(reference).name.casefold()
+    table = pythoncom.GetRunningObjectTable()
+    context = pythoncom.CreateBindCtx(0)
+    for moniker in table:
+        try:
+            if Path(moniker.GetDisplayName(context, None)).name.casefold() != wanted:
+                continue
+            document = win32com.client.Dispatch(table.GetObject(moniker).QueryInterface(pythoncom.IID_IDispatch))
+            if _matches(document, reference):
+                return document
+        except pythoncom.com_error:
+            continue  # the table belongs to every program, and one bad entry mustn't stop this
+    return None
+
+
+def _document(app: Any, kind: str, reference: str | None, may_open: bool = True) -> Any:
     """The open document called reference, the active one without a reference, or the file opened now."""
     if not reference:
         document = getattr(app, ACTIVE_DOCUMENT[kind])
@@ -132,6 +167,11 @@ def _document(app: Any, kind: str, reference: str | None) -> Any:
     for document in getattr(app, DOCUMENTS[kind]):
         if _matches(document, reference):
             return _checked(document)
+    document = _in_another_instance(reference)
+    if document is not None:
+        return _checked(document)
+    if not may_open:
+        raise OfficeAutomationError(f"{reference} isn't open. Open it with office.live_open first.")
     return _open_file(app, kind, reference)
 
 
@@ -147,18 +187,15 @@ def live_open(kind: str, path: str | None = None) -> dict:
 
 def live_save(kind: str, document: str | None = None, path: str | None = None) -> dict:
     opened = _document(_app(kind), kind, document)
-    if opened.ReadOnly:
-        raise OfficeAutomationError(f"{opened.Name} is open as read-only, so it can't be saved. Give a new path or reopen it.")
-    if not path:
-        if not opened.Path:
-            raise OfficeAutomationError(f"{opened.Name} has never been saved, so it needs a path.")
-        opened.Save()
-        return _summary(opened)
-
-    target = Path(path).expanduser().resolve()
-    if not is_allowed(target):
-        raise OfficeAutomationError(denied_message(target))
-    if opened.Path and _resolved(opened.FullName) == _resolved(path):
+    if not path and not opened.Path:
+        raise OfficeAutomationError(f"{opened.Name} has never been saved, so it needs a path.")
+    if path:
+        target = Path(path).expanduser().resolve()
+        if not is_allowed(target):
+            raise OfficeAutomationError(denied_message(target))
+    if not path or (opened.Path and _resolved(opened.FullName) == _resolved(path)):
+        if opened.ReadOnly:
+            raise OfficeAutomationError(f"{opened.Name} is open as read-only, so it can't be saved over. Give a new path.")
         opened.Save()
         return _summary(opened)
     if target.exists():
@@ -201,7 +238,7 @@ def _table(value: Any) -> list[list[Any]]:
 
 
 def live_read_range(workbook: str | None = None, address: str | None = None, sheet: str | None = None) -> dict:
-    book = _document(_app("excel"), "excel", workbook)
+    book = _document(_app("excel", start=False), "excel", workbook, may_open=False)
     named_sheet, cells = _split_address(address) if address else (None, None)
     target = _sheet(book, named_sheet or sheet)
     area = target.Range(cells) if cells else target.UsedRange
@@ -227,6 +264,69 @@ def live_write_range(workbook: str | None, start: str, rows: list[list[Any]], sh
     last = target.Cells(first.Row + len(rows) - 1, first.Column + width - 1)
     target.Range(first, last).Value = tuple(tuple(row + [None] * (width - len(row))) for row in rows)
     return {"sheet": target.Name, "start": cell, "rows": len(rows), "columns": width}
+
+
+def _bgr(color: str) -> int:
+    """Office keeps colours with blue in the high byte."""
+    red, green, blue = (int(color[index:index + 2], 16) for index in (1, 3, 5))
+    return blue << 16 | green << 8 | red
+
+
+def _check_format(settings: dict, known: set[str], aligns: dict) -> None:
+    unknown = set(settings) - known
+    if unknown:
+        raise OfficeAutomationError(f"Unknown format setting: {sorted(unknown)[0]}. Use {', '.join(sorted(known))}.")
+    if not settings:
+        raise OfficeAutomationError("Say what to change, such as bold or align.")
+    for key in ("color", "fill"):
+        if key in settings and not re.fullmatch(r"#[0-9a-fA-F]{6}", str(settings[key])):
+            raise OfficeAutomationError(f"Colours are written like #1F4E79, not {settings[key]}.")
+    if "align" in settings and settings["align"] not in aligns:
+        raise OfficeAutomationError(f"Alignment is one of {', '.join(aligns)}, not {settings['align']}.")
+
+
+def _set_font(font: Any, settings: dict, underline: tuple[int, int]) -> None:
+    for key, field in FONT_FIELDS.items():
+        if key in settings:
+            setattr(font, field, settings[key])
+    if "underline" in settings:
+        font.Underline = underline[bool(settings["underline"])]
+    if "color" in settings:
+        font.Color = _bgr(settings["color"])
+
+
+def live_format_range(workbook: str | None, address: str, settings: dict, sheet: str | None = None) -> dict:
+    _check_format(settings, EXCEL_FORMAT, XL_ALIGN)
+    book = _document(_app("excel"), "excel", workbook)
+    named_sheet, cells = _split_address(address)
+    area = _sheet(book, named_sheet or sheet).Range(cells)
+    _set_font(area.Font, settings, EXCEL_UNDERLINE)
+    if "fill" in settings:
+        area.Interior.Color = _bgr(settings["fill"])
+    if "number_format" in settings:
+        area.NumberFormat = settings["number_format"]
+    if "align" in settings:
+        area.HorizontalAlignment = XL_ALIGN[settings["align"]]
+    if settings.get("autofit"):
+        area.Columns.AutoFit()
+    return {"address": address, "changed": sorted(settings)}
+
+
+def live_create_chart(workbook: str | None, source: str, chart_type: str = "column", title: str | None = None) -> dict:
+    """Add a chart of a range, on its sheet and clear of the data."""
+    if chart_type not in CHART_TYPES:
+        raise OfficeAutomationError(f"Unknown chart type: {chart_type}. Use {', '.join(CHART_TYPES)}.")
+    book = _document(_app("excel"), "excel", workbook)
+    sheet_name, cells = _split_address(source)
+    target = _sheet(book, sheet_name)
+    area = target.Range(cells)
+    anchor = target.Cells(area.Row, area.Column + area.Columns.Count + 1)
+    shape = target.Shapes.AddChart2(DEFAULT_CHART_STYLE, CHART_TYPES[chart_type], anchor.Left, anchor.Top, CHART_WIDTH, CHART_HEIGHT)
+    shape.Chart.SetSourceData(area)
+    if title:
+        shape.Chart.HasTitle = True
+        shape.Chart.ChartTitle.Text = title
+    return {"sheet": target.Name, "source": source, "chart": shape.Name}
 
 
 def live_create_pivot(workbook: str | None, source: str, destination: str = "Pivot!A3", rows: list[str] = (),
@@ -273,7 +373,7 @@ def _slide_text(slide: Any) -> list[str]:
 def live_read(kind: str, document: str | None = None) -> dict:
     if kind == "excel":
         raise OfficeAutomationError("Use office.live_read_range for Excel.")
-    opened = _document(_app(kind), kind, document)
+    opened = _document(_app(kind, start=False), kind, document, may_open=False)
     if kind == "word":
         text = opened.Content.Text
         return {**_summary(opened), "text": text[:MAX_READ_CHARACTERS], "truncated": len(text) > MAX_READ_CHARACTERS}
@@ -285,21 +385,78 @@ def _check_word_edit(edit: dict) -> None:
     if action == "insert" and isinstance(edit.get("text"), str):
         return
     if action == "replace" and edit.get("find") and isinstance(edit.get("replace"), str):
-        if max(len(edit["find"]), len(edit["replace"])) > MAX_WORD_FIND:
-            raise OfficeAutomationError(f"Word can only find and replace {MAX_WORD_FIND} characters at a time.")
         return
-    raise OfficeAutomationError(f"Word edits are insert (text, where) or replace (find, replace), not: {edit}")
+    if action == "format":
+        _check_format({key: value for key, value in edit.items() if key not in ("action", "find")}, WORD_FORMAT, WD_ALIGN)
+        return
+    if action == "table" and edit.get("rows") and all(isinstance(row, list) and row for row in edit["rows"]):
+        return
+    raise OfficeAutomationError(f"Word edits are insert (text, where), replace (find, replace), format (find, settings) or table (rows), not: {edit}")
+
+
+def _word_text(text: str) -> str:
+    return text.replace("\r\n", "\r").replace("\n", "\r")
+
+
+def _next_match(document: Any, wanted: str, start: int) -> Any:
+    """The first place wanted appears from start, ignoring case, or None."""
+    opening = wanted[:WORD_FIND_START].replace("^", "^^").replace("\r", "^p")
+    while True:
+        found = document.Range(start, document.Content.End)
+        if not found.Find.Execute(opening, False, False, False, False, False, True, WD_FIND_STOP):
+            return None
+        found.End = found.Start + len(wanted)
+        if found.Text.casefold() == wanted.casefold():
+            return found
+        start = found.Start + 1
+
+
+def _each_match(document: Any, text: str) -> Iterator[Any]:
+    """Every match in turn. Each may be changed before the next, and the search goes on after the change."""
+    wanted = _word_text(text)
+    start = 0
+    while (found := _next_match(document, wanted, start)) is not None:
+        yield found
+        start = found.End
+    if not start:
+        raise OfficeAutomationError(f"Didn't find: {text}")
+
+
+def _style_word(area: Any, edit: dict) -> None:
+    _set_font(area.Font, edit, WORD_UNDERLINE)
+    if "align" in edit:
+        area.ParagraphFormat.Alignment = WD_ALIGN[edit["align"]]
+    if "style" in edit:
+        area.Style = edit["style"]
+
+
+def _add_word_table(document: Any, rows: list[list]) -> None:
+    document.Content.InsertParagraphAfter()
+    end = document.Content
+    end.Collapse(WD_COLLAPSE_END)
+    table = document.Tables.Add(end, len(rows), max(len(row) for row in rows))
+    table.Borders.Enable = True
+    for row_number, row in enumerate(rows, 1):
+        for column_number, value in enumerate(row, 1):
+            table.Cell(row_number, column_number).Range.Text = str(value)
 
 
 def _apply_word_edit(document: Any, edit: dict) -> None:
     if edit["action"] == "insert":
         if edit.get("where") == "start":
-            document.Content.InsertBefore(edit["text"])
+            document.Content.InsertBefore(_word_text(edit["text"]))
         else:
-            document.Content.InsertAfter(edit["text"])
-    elif not document.Content.Find.Execute(edit["find"], False, False, False, False, False, True, WD_FIND_CONTINUE, False,
-                                           edit["replace"], WD_REPLACE_ALL):
-        raise OfficeAutomationError(f"Didn't find: {edit['find']}")
+            document.Content.InsertAfter(_word_text(edit["text"]))
+    elif edit["action"] == "replace":
+        for found in _each_match(document, edit["find"]):
+            found.Text = _word_text(edit["replace"])
+    elif edit["action"] == "table":
+        _add_word_table(document, edit["rows"])
+    elif edit.get("find"):
+        for found in _each_match(document, edit["find"]):
+            _style_word(found, edit)
+    else:
+        _style_word(document.Content, edit)
 
 
 def _check_slide_edits(presentation: Any, edits: list[dict]) -> None:
@@ -307,11 +464,12 @@ def _check_slide_edits(presentation: Any, edits: list[dict]) -> None:
     for edit in edits:
         if edit.get("action") == "add_slide":
             slides += 1
-        elif edit.get("action") == "set_text" and isinstance(edit.get("text"), str):
+        elif edit.get("action") in ("set_text", "delete_slide") and (edit["action"] == "delete_slide" or isinstance(edit.get("text"), str)):
             if not 1 <= edit.get("slide", 0) <= slides:
                 raise OfficeAutomationError(f"There is no slide {edit.get('slide')}.")
+            slides -= edit["action"] == "delete_slide"
         else:
-            raise OfficeAutomationError(f"PowerPoint edits are add_slide (title, body) or set_text (slide, shape, text), not: {edit}")
+            raise OfficeAutomationError(f"PowerPoint edits are add_slide (title, body), set_text (slide, shape, text) or delete_slide (slide), not: {edit}")
 
 
 def _add_slide(presentation: Any) -> Any:
@@ -332,6 +490,8 @@ def _apply_slide_edit(presentation: Any, edit: dict) -> None:
         _set_shape_text(slide, 1, edit.get("title", ""))
         if edit.get("body"):
             _set_shape_text(slide, 2, edit["body"])
+    elif edit["action"] == "delete_slide":
+        list(presentation.Slides)[edit["slide"] - 1].Delete()
     else:
         _set_shape_text(list(presentation.Slides)[edit["slide"] - 1], edit.get("shape", 1), edit["text"])
 
@@ -347,6 +507,11 @@ def live_edit(kind: str, document: str | None, edits: list[dict]) -> dict:
     else:
         _check_slide_edits(opened, edits)
         apply = _apply_slide_edit
-    for edit in edits:
-        apply(opened, edit)
+    for applied, edit in enumerate(edits):
+        try:
+            apply(opened, edit)
+        except OfficeAutomationError as exc:
+            # The earlier edits stay, and running the whole list again would repeat them.
+            raise OfficeAutomationError(f"{exc} {applied} edit before it stayed in the document." if applied == 1 else
+                                        f"{exc} {applied} edits before it stayed in the document.") from None
     return {**_summary(opened), "edits_applied": len(edits)}

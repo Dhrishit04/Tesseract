@@ -7,6 +7,8 @@ pub struct VoiceStatus {
     pub stt: serde_json::Value,
     pub tts: serde_json::Value,
     pub pipeline: Option<serde_json::Value>,
+    #[serde(default)]
+    pub start_error: Option<String>,
     pub enabled: bool,
     /// False when the optional voice packages are not installed in the sidecar.
     #[serde(default)]
@@ -25,6 +27,7 @@ pub async fn get_voice_status() -> Result<VoiceStatus, String> {
     let client = reqwest::Client::new();
     let resp = client
         .get("http://127.0.0.1:8765/voice/status")
+        .timeout(std::time::Duration::from_secs(5))
         .send()
         .await
         .map_err(|e| format!("Sidecar unreachable: {}", e))?;

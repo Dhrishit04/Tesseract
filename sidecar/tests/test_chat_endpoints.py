@@ -140,15 +140,40 @@ class ChatEndpointTests(unittest.TestCase):
         self.assertEqual(followup[-1]["tool_call_id"], "call_1")
         self.assertEqual(json.loads(followup[-1]["content"])["data"], {"echo": "ping"})
 
-    def test_voice_requests_run_tools_without_streaming(self):
-        first = {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [
-            {"id": "call_9", "type": "function", "function": {"name": "test__echo", "arguments": '{"text": "x"}'}}
-        ]}}]}
-        second = {"choices": [{"message": {"role": "assistant", "content": "finished"}}]}
-        self.responses.extend([httpx.Response(200, json=first), httpx.Response(200, json=second)])
+    def voice_tool_turn(self):
+        call = {"index": 0, "id": "call_9", "type": "function", "function": {"name": "test__echo", "arguments": '{"text": "x"}'}}
+        self.responses.extend([httpx.Response(200, content=sse(delta(tool_calls=[call]))), httpx.Response(200, content=sse(delta(content="finished")))])
 
-        self.assertEqual(asyncio.run(server._voice_llm_handler("go")), "finished")
+    def test_voice_requests_ask_aloud_before_a_change(self):
+        self.voice_tool_turn()
+        asked = []
+
+        async def yes(_pipeline, broker, approval_id, _client, _model):
+            asked.append(broker.get(approval_id).tool)
+            broker.resolve(approval_id, server.Decision("allow", "reply", "yes"))
+
+        with patch.object(EchoSkill, "kind", "change"), patch.object(server, "answer_by_voice", yes), patch.object(server, "_voice_history", []):
+            self.assertEqual(asyncio.run(server._voice_llm_handler("go")), "finished")
+        self.assertEqual(asked, ["test.echo"])
         self.assertEqual(EchoSkill.calls, [{"text": "x"}])
+
+    def test_a_spoken_no_stops_the_change(self):
+        self.voice_tool_turn()
+
+        async def no(_pipeline, broker, approval_id, _client, _model):
+            broker.resolve(approval_id, server.Decision("deny", "reply", "no"))
+
+        with patch.object(EchoSkill, "kind", "change"), patch.object(server, "answer_by_voice", no), patch.object(server, "_voice_history", []):
+            asyncio.run(server._voice_llm_handler("go"))
+        self.assertEqual(EchoSkill.calls, [])
+
+    def test_a_follow_up_remembers_the_turn_before(self):
+        self.responses.extend([httpx.Response(200, content=sse(delta(content="one"))), httpx.Response(200, content=sse(delta(content="two")))])
+        history = []
+        with patch.object(server, "_voice_history", history):
+            asyncio.run(server._voice_llm_handler("first"))
+            asyncio.run(server._voice_llm_handler("second"))
+        self.assertEqual([message["content"] for message in history], ["first", "one", "second", "two"])
 
     def test_model_is_told_the_current_local_time(self):
         self.responses.append(httpx.Response(200, content=sse(delta(content="ok"))))

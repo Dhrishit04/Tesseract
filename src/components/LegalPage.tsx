@@ -23,7 +23,7 @@ const PRIVACY: LegalDocument = {
         <>
           <p>
             Your settings are saved in <code>~/.tesseract/settings.json</code>. This file holds your OpenRouter
-            API key, your Google OAuth client ID and secret, your Picovoice access key and your preferences.
+            API key, your Google OAuth client ID and secret and your preferences.
             It is stored as plain text, protected only by your operating system account.
           </p>
           <p>
@@ -52,9 +52,9 @@ const PRIVACY: LegalDocument = {
             revokes that permission with Google and deletes the stored tokens.
           </p>
           <p>
-            <strong>Voice.</strong> Speech recognition (whisper.cpp) and the Piper voice run on your computer.
-            The wake word engine (Porcupine) checks your access key with Picovoice. If you choose the OpenRouter
-            voice, the text to be spoken is sent to OpenRouter.
+            <strong>Voice.</strong> The wake word, speech recognition and the Piper voice run on your computer,
+            and their models are downloaded once. What you say is then sent as text to your model provider, like a
+            typed message. If you choose the OpenRouter voice, the text to be spoken is sent to OpenRouter.
           </p>
           <p>Each of these services handles data under its own terms and privacy policy.</p>
         </>
@@ -98,7 +98,7 @@ const TERMS: LegalDocument = {
       title: "Your accounts and keys",
       body: (
         <p>
-          You supply your own OpenRouter API key, Google OAuth client and Picovoice key. Charges from those
+          You supply your own OpenRouter API key and Google OAuth client. Charges from those
           services are billed to you by them, and your use of each is governed by its own terms.
         </p>
       ),

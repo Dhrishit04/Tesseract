@@ -1,24 +1,26 @@
 """Text-to-Speech using Piper TTS (local) with OpenRouter TTS fallback."""
 
+import asyncio
+import importlib.util
+import logging
 import os
 import tempfile
+import wave
+from pathlib import Path
 from typing import Optional
 
 import httpx
+import numpy as np
 
 from llm.openrouter import OpenRouterClient
 from skills.skill_base import SkillResult
+from voice.model_store import model_dir
 
-# Optional dependencies - may not be available on all platforms
-try:
-    import numpy as np
-    import sounddevice as sd
-    VOICE_DEPS_AVAILABLE = True
-except ImportError as e:
-    VOICE_DEPS_AVAILABLE = False
-    _import_error = e
-    np = None
-    sd = None
+logger = logging.getLogger(__name__)
+
+# Piper is imported when first used, so the app starts as fast with voice installed as without.
+VOICE_DEPS_AVAILABLE = bool(importlib.util.find_spec("sounddevice"))
+INSTALL_HINT = "Voice packages aren't installed. Run: uv pip install -e \".[voice]\""
 
 
 # Settings that are baked into the engine when it is created.
@@ -39,7 +41,7 @@ class PiperTTS:
 
         Args:
             voice: Piper voice name (e.g., "en_US-lessac-medium", "en_US-amy-low")
-            model_dir: Directory containing Piper voice models
+            model_dir: Directory with the voice models, downloaded there when missing
             speed: Speech speed multiplier
         """
         self.voice = voice
@@ -50,13 +52,16 @@ class PiperTTS:
         self._initialized = False
 
     def initialize(self) -> SkillResult:
-        """Initialize Piper TTS."""
+        """Load the voice, downloading it the first time."""
         try:
-            import piper
-            self._piper = piper.PiperVoice.load(
-                model_path=self._get_model_path(self.voice),
-                config_path=self._get_config_path(self.voice),
-            )
+            from piper import PiperVoice
+            from piper.download_voices import download_voice
+
+            folder = Path(self.model_dir) if self.model_dir else model_dir("piper")
+            model_path = folder / f"{self.voice}.onnx"
+            if not model_path.is_file():
+                download_voice(self.voice, folder)
+            self._piper = PiperVoice.load(model_path)
             self._sample_rate = self._piper.config.sample_rate
             self._initialized = True
             return SkillResult.success({
@@ -64,20 +69,8 @@ class PiperTTS:
                 "sample_rate": self._sample_rate,
             })
         except Exception as e:
+            logger.exception("Could not load the Piper voice")
             return SkillResult.failure(f"Failed to initialize Piper TTS: {e}")
-
-    def _get_model_path(self, voice: str) -> str:
-        """Get path to Piper model file."""
-        if self.model_dir:
-            return os.path.join(self.model_dir, f"{voice}.onnx")
-        # Default to piper's model directory
-        return os.path.expanduser(f"~/.local/share/piper/voices/{voice}.onnx")
-
-    def _get_config_path(self, voice: str) -> str:
-        """Get path to Piper config file."""
-        if self.model_dir:
-            return os.path.join(self.model_dir, f"{voice}.onnx.json")
-        return os.path.expanduser(f"~/.local/share/piper/voices/{voice}.onnx.json")
 
     def synthesize(self, text: str) -> SkillResult:
         """Synthesize text to audio file."""
@@ -87,41 +80,18 @@ class PiperTTS:
                 return init_result
 
         try:
+            from piper import SynthesisConfig
+
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
                 output_path = tmp.name
 
-            # Synthesize
-            self._piper.synthesize(text, output_path)
+            with wave.open(output_path, "wb") as wav_file:
+                self._piper.synthesize_wav(text, wav_file, SynthesisConfig(length_scale=1 / self.speed))
 
             return SkillResult.success({"audio_path": output_path})
         except Exception as e:
+            logger.exception("Piper synthesis failed")
             return SkillResult.failure(f"Piper synthesis failed: {e}")
-
-    def synthesize_stream(self, text: str):
-        """Synthesize text and yield audio chunks for streaming playback."""
-        if not self._initialized:
-            init_result = self.initialize()
-            if not init_result.success:
-                raise RuntimeError(f"Piper not initialized: {init_result.error}")
-
-        # Piper doesn't easily stream, so we synthesize to file then stream playback
-        result = self.synthesize(text)
-        if not result.success:
-            raise RuntimeError(result.error)
-
-        try:
-            import wave
-            with wave.open(result.data["audio_path"], "rb") as wf:
-                chunk_size = 1024
-                data = wf.readframes(chunk_size)
-                while data:
-                    yield np.frombuffer(data, dtype=np.int16)
-                    data = wf.readframes(chunk_size)
-        finally:
-            try:
-                os.unlink(result.data["audio_path"])
-            except Exception:
-                pass
 
 
 class OpenRouterTTS:
@@ -182,10 +152,7 @@ class TTSEngine:
     def initialize(self) -> SkillResult:
         """Initialize TTS engines."""
         if not VOICE_DEPS_AVAILABLE:
-            return SkillResult.failure(
-                f"Voice dependencies not available. Install with: pip install -e '.[voice]'. "
-                f"Original error: {_import_error}"
-            )
+            return SkillResult.failure(INSTALL_HINT)
 
         results = {}
 
@@ -216,19 +183,16 @@ class TTSEngine:
     async def speak(self, text: str) -> SkillResult:
         """Speak text using the best available engine."""
         if not VOICE_DEPS_AVAILABLE:
-            return SkillResult.failure(
-                f"Voice dependencies not available. Install with: pip install -e '.[voice]'. "
-                f"Original error: {_import_error}"
-            )
+            return SkillResult.failure(INSTALL_HINT)
 
         if not text.strip():
             return SkillResult.failure("Empty text")
 
         # Try primary engine
         if self._use_piper and self._piper and self._piper._initialized:
-            result = self._piper.synthesize(text)
+            result = await asyncio.to_thread(self._piper.synthesize, text)
             if result.success:
-                await self._play_audio(result.data["audio_path"])
+                await asyncio.to_thread(self._play_audio, result.data["audio_path"])
                 try:
                     os.unlink(result.data["audio_path"])
                 except Exception:
@@ -239,7 +203,7 @@ class TTSEngine:
         if self._openrouter:
             result = await self._openrouter.synthesize(text)
             if result.success:
-                await self._play_audio(result.data["audio_path"])
+                await asyncio.to_thread(self._play_audio, result.data["audio_path"])
                 try:
                     os.unlink(result.data["audio_path"])
                 except Exception:
@@ -248,15 +212,12 @@ class TTSEngine:
 
         return SkillResult.failure("No TTS engine available")
 
-    async def _play_audio(self, audio_path: str):
-        """Play audio file."""
-        if not VOICE_DEPS_AVAILABLE:
-            print("Audio playback skipped: voice dependencies not available")
-            return
+    def _play_audio(self, audio_path: str):
+        """Play audio file, returning when it ends or stop() is called."""
+        import sounddevice as sd
 
         self._playing = True
         try:
-            import wave
             with wave.open(audio_path, "rb") as wf:
                 sample_rate = wf.getframerate()
                 channels = wf.getnchannels()
@@ -285,8 +246,8 @@ class TTSEngine:
 
                 stream.stop()
                 stream.close()
-        except Exception as e:
-            print(f"Audio playback error: {e}")
+        except Exception:
+            logger.exception("Audio playback failed")
         finally:
             self._playing = False
 
@@ -332,24 +293,19 @@ class TTSSkill:
     async def initialize(self) -> SkillResult:
         """Initialize TTS engine."""
         if not VOICE_DEPS_AVAILABLE:
-            return SkillResult.failure(
-                f"Voice dependencies not available. Install with: pip install -e '.[voice]'. "
-                f"Original error: {_import_error}"
-            )
+            return SkillResult.failure(INSTALL_HINT)
 
         if self.engine is None:
             self.engine = TTSEngine(self._settings)
             if self._openrouter_client is not None:
                 self.engine.set_openrouter_client(self._openrouter_client)
-        return self.engine.initialize()
+        # Off the event loop: the first call downloads the voice.
+        return await asyncio.to_thread(self.engine.initialize)
 
     async def speak(self, text: str) -> SkillResult:
         """Speak text."""
         if not VOICE_DEPS_AVAILABLE:
-            return SkillResult.failure(
-                f"Voice dependencies not available. Install with: pip install -e '.[voice]'. "
-                f"Original error: {_import_error}"
-            )
+            return SkillResult.failure(INSTALL_HINT)
 
         if self.engine is None:
             init_result = await self.initialize()

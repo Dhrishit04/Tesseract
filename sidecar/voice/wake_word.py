@@ -1,189 +1,117 @@
-"""Wake word detection using Porcupine (Picovoice)."""
+"""Wake word detection using openWakeWord, which runs on the CPU and needs no account."""
 
-import os
-import struct
+import asyncio
+import importlib.util
+import logging
 import threading
-import time
+from pathlib import Path
 from typing import Callable, Optional
 
 from skills.skill_base import SkillResult
+from voice.microphones import input_device
+from voice.model_store import model_dir
 
-# Optional dependencies - may not be available on all platforms
-try:
-    import pvporcupine
-    import sounddevice as sd
-    import numpy as np
-    VOICE_DEPS_AVAILABLE = True
-except ImportError as e:
-    VOICE_DEPS_AVAILABLE = False
-    _import_error = e
-    pvporcupine = None
-    sd = None
-    np = None
+logger = logging.getLogger(__name__)
 
+# Heavy to load, so the libraries are imported when listening starts, not when the app does.
+VOICE_DEPS_AVAILABLE = all(importlib.util.find_spec(name) for name in ("openwakeword", "sounddevice"))
+INSTALL_HINT = "Voice packages aren't installed. Run: uv pip install -e \".[voice]\""
+
+DEFAULT_WAKE_WORD = "hey_jarvis"
+BUILT_IN_WAKE_WORDS = {"hey_jarvis": "hey_jarvis_v0.1", "alexa": "alexa_v0.1", "hey_mycroft": "hey_mycroft_v0.1", "hey_rhasspy": "hey_rhasspy_v0.1"}
+TRAINED_MODELS = Path(__file__).parent / "models"
+SAMPLE_RATE = 16000
+FRAME_SAMPLES = 1280  # the 80 ms openWakeWord works in
+MIN_THRESHOLD = 0.1
+MAX_THRESHOLD = 0.9
 
 # Settings that are baked into the engine when it is created.
-ENGINE_SETTINGS = ("wake_word", "porcupine_access_key")
+ENGINE_SETTINGS = ("wake_word", "wake_word_sensitivity", "input_device")
+
+
+def available_wake_words() -> list[str]:
+    """The built-in words, plus any model trained with tools/wakeword."""
+    return [*(path.stem for path in sorted(TRAINED_MODELS.glob("*.onnx"))), *BUILT_IN_WAKE_WORDS]
+
+
+def threshold_for(sensitivity: float) -> float:
+    """The score a detection needs: more sensitive means a lower bar."""
+    return min(MAX_THRESHOLD, max(MIN_THRESHOLD, 1 - sensitivity))
+
+
+def _load_model(wake_word: str):
+    from openwakeword.model import Model
+    from openwakeword.utils import download_models
+
+    folder = model_dir("wakeword")
+    trained = TRAINED_MODELS / f"{wake_word}.onnx"
+    if trained.is_file():
+        download_models([], target_directory=str(folder))
+        path = trained
+    else:
+        name = wake_word if wake_word in BUILT_IN_WAKE_WORDS else DEFAULT_WAKE_WORD
+        download_models([name], target_directory=str(folder))
+        path = folder / f"{BUILT_IN_WAKE_WORDS[name]}.onnx"
+    return Model(wakeword_models=[str(path)], inference_framework="onnx",
+                 melspec_model_path=str(folder / "melspectrogram.onnx"), embedding_model_path=str(folder / "embedding_model.onnx"))
 
 
 class WakeWordDetector:
-    """Detects wake word using Porcupine."""
+    """Listens to the microphone on its own thread and reports each detection."""
 
-    def __init__(
-        self,
-        access_key: str,
-        keywords: list[str] = None,
-        keyword_paths: list[str] = None,
-        sensitivities: list[float] = None,
-        on_detected: Callable[[str], None] = None,
-    ):
-        """
-        Initialize the wake word detector.
-
-        Args:
-            access_key: Picovoice access key (get from https://console.picovoice.ai/)
-            keywords: Built-in keywords to detect (e.g., ["jarvis", "alexa", "hey google"])
-            keyword_paths: Custom .ppn keyword file paths
-            sensitivities: Sensitivity for each keyword (0.0 to 1.0)
-            on_detected: Callback when wake word is detected (receives keyword name)
-        """
-        self.access_key = access_key
-        self.keywords = keywords or ["jarvis"]  # Default wake word
-        self.keyword_paths = keyword_paths or []
-        self.sensitivities = sensitivities or [0.5] * len(self.keywords)
+    def __init__(self, wake_word: str = DEFAULT_WAKE_WORD, sensitivity: float = 0.5, on_detected: Callable[[str], None] = None, microphone: str = ""):
+        self.wake_word = wake_word
+        self.threshold = threshold_for(sensitivity)
         self.on_detected = on_detected
-
-        self._porcupine = None
-        self._audio_stream = None
+        self.microphone = microphone
+        self._model = None
         self._running = False
         self._thread = None
 
-    def initialize(self) -> SkillResult:
-        """Initialize Porcupine."""
-        if not VOICE_DEPS_AVAILABLE:
-            return SkillResult.failure(
-                f"Voice dependencies not available. Install with: pip install -e '.[voice]'. "
-                f"Original error: {_import_error}"
-            )
-
-        try:
-            if not self.access_key:
-                return SkillResult.failure(
-                    "Porcupine access key not configured. Get one from https://console.picovoice.ai/"
-                )
-
-            # Combine built-in keywords and custom keyword paths
-            all_keywords = list(self.keywords)
-            all_sensitivities = list(self.sensitivities)
-
-            for i, path in enumerate(self.keyword_paths):
-                if not os.path.exists(path):
-                    return SkillResult.failure(f"Keyword file not found: {path}")
-                all_keywords.append(f"custom_{i}")
-                if i < len(self.sensitivities):
-                    all_sensitivities.append(self.sensitivities[i])
-                else:
-                    all_sensitivities.append(0.5)
-
-            self._porcupine = pvporcupine.create(
-                access_key=self.access_key,
-                keywords=all_keywords if not self.keyword_paths else None,
-                keyword_paths=self.keyword_paths if self.keyword_paths else None,
-                sensitivities=all_sensitivities,
-            )
-            return SkillResult.success({"frame_length": self._porcupine.frame_length, "sample_rate": self._porcupine.sample_rate})
-        except pvporcupine.PorcupineInvalidArgumentError as e:
-            return SkillResult.failure(f"Invalid Porcupine arguments: {e}")
-        except pvporcupine.PorcupineActivationError as e:
-            return SkillResult.failure(f"Porcupine activation error: {e}")
-        except Exception as e:
-            return SkillResult.failure(f"Failed to initialize Porcupine: {e}")
-
     def start(self) -> SkillResult:
-        """Start listening for wake word."""
+        """Start listening. Blocks while the model loads, and the first time while it downloads."""
         if self._running:
             return SkillResult.success({"status": "already_running"})
-
-        if self._porcupine is None:
-            init_result = self.initialize()
-            if not init_result.success:
-                return init_result
-
+        if not VOICE_DEPS_AVAILABLE:
+            return SkillResult.failure(INSTALL_HINT)
         try:
-            self._running = True
-            self._thread = threading.Thread(target=self._listen_loop, daemon=True)
-            self._thread.start()
-            return SkillResult.success({"status": "started"})
+            import sounddevice as sd
+
+            if self._model is None:
+                self._model = _load_model(self.wake_word)
+            # Opened here so a missing or blocked microphone is reported, not lost on the thread.
+            stream = sd.InputStream(device=input_device(self.microphone), samplerate=SAMPLE_RATE, blocksize=FRAME_SAMPLES, dtype="int16", channels=1)
+            stream.start()
         except Exception as e:
-            self._running = False
-            return SkillResult.failure(f"Failed to start wake word detection: {e}")
+            logger.exception("Could not start the wake word")
+            return SkillResult.failure(f"Couldn't start listening: {e}")
+        self._running = True
+        self._thread = threading.Thread(target=self._listen_loop, args=(stream,), daemon=True)
+        self._thread.start()
+        return SkillResult.success({"status": "started"})
 
     def stop(self) -> SkillResult:
-        """Stop listening for wake word."""
+        """Stop listening."""
         self._running = False
-        if self._audio_stream:
-            try:
-                self._audio_stream.stop()
-                self._audio_stream.close()
-            except Exception:
-                pass
-            self._audio_stream = None
         if self._thread:
             self._thread.join(timeout=2.0)
             self._thread = None
         return SkillResult.success({"status": "stopped"})
 
-    def _listen_loop(self):
-        """Main audio processing loop."""
+    def _listen_loop(self, stream) -> None:
         try:
-            self._audio_stream = sd.InputStream(
-                samplerate=self._porcupine.sample_rate,
-                blocksize=self._porcupine.frame_length,
-                dtype="int16",
-                channels=1,
-            )
-            self._audio_stream.start()
-
             while self._running:
-                try:
-                    # Read audio frame
-                    audio_frame, overflowed = self._audio_stream.read(self._porcupine.frame_length)
-                    if overflowed:
-                        continue
-
-                    # Process with Porcupine
-                    pcm = struct.unpack_from("h" * self._porcupine.frame_length, audio_frame.tobytes())
-                    keyword_index = self._porcupine.process(pcm)
-
-                    if keyword_index >= 0:
-                        # Wake word detected!
-                        keyword_name = self.keywords[keyword_index] if keyword_index < len(self.keywords) else f"custom_{keyword_index - len(self.keywords)}"
-                        if self.on_detected:
-                            self.on_detected(keyword_name)
-                        # Brief pause to avoid multiple detections
-                        time.sleep(0.5)
-
-                except Exception as e:
-                    if self._running:
-                        print(f"Wake word detection error: {e}")
-                        time.sleep(0.1)
-
-        except Exception as e:
-            print(f"Wake word audio stream error: {e}")
+                frame, _overflowed = stream.read(FRAME_SAMPLES)
+                if max(self._model.predict(frame.flatten()).values()) >= self.threshold:
+                    self._model.reset()  # or the same words count again on the next frames
+                    if self.on_detected:
+                        self.on_detected(self.wake_word)
+        except Exception:
+            logger.exception("Wake word listening stopped")
+            self._running = False
         finally:
-            if self._audio_stream:
-                try:
-                    self._audio_stream.stop()
-                    self._audio_stream.close()
-                except Exception:
-                    pass
-
-    def cleanup(self):
-        """Clean up resources."""
-        self.stop()
-        if self._porcupine:
-            self._porcupine.delete()
-            self._porcupine = None
+            stream.stop()
+            stream.close()
 
 
 class WakeWordSkill:
@@ -198,9 +126,9 @@ class WakeWordSkill:
     def load_settings(self, settings: dict):
         """Load voice settings; rebuild an idle engine when its own settings changed."""
         new = dict(settings.get("voice", {}))
-        new.setdefault("wake_word", "jarvis")
+        new.setdefault("wake_word", DEFAULT_WAKE_WORD)
         new.setdefault("wake_word_enabled", True)
-        new.setdefault("porcupine_access_key", "")
+        new.setdefault("wake_word_sensitivity", 0.5)
         engine = self.detector
         changed = any(new.get(k) != self._settings.get(k) for k in ENGINE_SETTINGS)
         if engine is not None and (changed or self._rebuild_pending):
@@ -218,46 +146,24 @@ class WakeWordSkill:
 
     async def start_listening(self) -> SkillResult:
         """Start wake word detection."""
-        if not VOICE_DEPS_AVAILABLE:
-            return SkillResult.failure(
-                f"Voice dependencies not available. Install with: pip install -e '.[voice]'. "
-                f"Original error: {_import_error}"
-            )
-
         if self.detector is None:
-            self.detector = WakeWordDetector(
-                access_key=self._settings.get("porcupine_access_key", ""),
-                keywords=[self._settings.get("wake_word", "jarvis")],
-                on_detected=self._callback or self._on_wake_word,
-            )
-
-        result = self.detector.start()
-        if result.success:
-            self._settings["wake_word_active"] = True
-        return result
+            self.detector = WakeWordDetector(self._settings.get("wake_word", DEFAULT_WAKE_WORD),
+                                             self._settings.get("wake_word_sensitivity", 0.5), self._callback, self._settings.get("input_device", ""))
+        return await asyncio.to_thread(self.detector.start)
 
     async def stop_listening(self) -> SkillResult:
         """Stop wake word detection."""
         if self.detector:
-            result = self.detector.stop()
-            if result.success:
-                self._settings["wake_word_active"] = False
-            return result
+            return await asyncio.to_thread(self.detector.stop)
         return SkillResult.success({"status": "not_running"})
-
-    async def _on_wake_word(self, keyword: str):
-        """Callback when wake word is detected."""
-        print(f"Wake word detected: {keyword}")
-        # This will trigger the voice pipeline to start recording
-        # The actual recording/STT will be handled by a separate skill/endpoint
 
     def get_status(self) -> dict:
         """Get current wake word status."""
         return {
             "enabled": self._settings.get("wake_word_enabled", False),
             "active": bool(self.detector and self.detector._running),
-            "wake_word": self._settings.get("wake_word", "jarvis"),
-            "has_access_key": bool(self._settings.get("porcupine_access_key")),
+            "wake_word": self._settings.get("wake_word", DEFAULT_WAKE_WORD),
+            "choices": available_wake_words(),
             "dependencies_available": VOICE_DEPS_AVAILABLE,
         }
 

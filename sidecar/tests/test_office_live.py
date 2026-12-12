@@ -162,6 +162,35 @@ class AttachTests(LiveTestCase):
         with self.assertRaises(OfficeAutomationError):
             office_live.live_read_range("book.xlsx")
 
+    def test_reading_never_opens_a_closed_file(self):
+        path = self.folder / "book.xlsx"
+        path.write_text("x")
+        excel = self.connect_to(fake_excel())
+        with self.assertRaisesRegex(OfficeAutomationError, "isn't open"):
+            office_live.live_read_range(str(path))
+        self.assertEqual(excel.Workbooks.opened, [])
+
+    def test_reading_never_starts_office(self):
+        client = MagicMock()
+        client.GetActiveObject.side_effect = pythoncom.com_error(-2147221021, "Operation unavailable", None, None)
+        with patch.dict("sys.modules", {"win32com": MagicMock(client=client), "win32com.client": client}), \
+                self.assertRaisesRegex(OfficeAutomationError, "isn't open"):
+            office_live.live_read_range("book.xlsx")
+        client.Dispatch.assert_not_called()
+
+    def test_a_workbook_in_a_second_excel_is_found(self):
+        other = fake_workbook("C:\\folder\\book.xlsx")
+        excel = self.connect_to(fake_excel())
+        with patch("automation.office_live._in_another_instance", return_value=other):
+            self.assertEqual(office_live.live_open("excel", "book.xlsx")["name"], "book.xlsx")
+        self.assertEqual(excel.Workbooks.opened, [])
+
+    def test_a_workbook_in_a_second_excel_keeps_the_access_rules(self):
+        self.connect_to(fake_excel())
+        with patch("automation.office_live._in_another_instance", return_value=fake_workbook("C:\\blocked\\book.xlsx")), \
+                self.assertRaises(OfficeAutomationError):
+            office_live.live_read_range("book.xlsx")
+
     def test_no_path_makes_a_new_document(self):
         excel = self.connect_to(fake_excel())
         self.assertEqual(office_live.live_open("excel")["document"], "Book2")
@@ -216,6 +245,52 @@ class RangeTests(LiveTestCase):
         big.Rows.Count = 1048576
         result = office_live.live_read_range("Book1", "A:A")
         self.assertTrue(result["truncated"])
+
+
+class FormatTests(LiveTestCase):
+    def setUp(self):
+        super().setUp()
+        self.workbook = fake_workbook("Book1")
+        self.sheet = self.workbook.Worksheets[0]
+        self.area = self.sheet.ranges["A1:C1"] = MagicMock(Row=1, Column=1)
+        self.area.Columns.Count = 3
+        self.sheet.Range = MagicMock(return_value=self.area)
+        self.connect_to(fake_excel(self.workbook))
+
+    def test_formats_a_range(self):
+        office_live.live_format_range("Book1", "A1:C1", {"bold": True, "color": "#FF0000", "fill": "#0000FF", "number_format": "0.00", "align": "center", "autofit": True})
+        self.assertIs(self.area.Font.Bold, True)
+        self.assertEqual(self.area.Font.Color, 0x0000FF)
+        self.assertEqual(self.area.Interior.Color, 0xFF0000)
+        self.assertEqual(self.area.NumberFormat, "0.00")
+        self.assertEqual(self.area.HorizontalAlignment, office_live.XL_ALIGN["center"])
+        self.area.Columns.AutoFit.assert_called_once()
+
+    def test_a_setting_it_doesnt_know_changes_nothing(self):
+        with self.assertRaisesRegex(OfficeAutomationError, "sparkle"):
+            office_live.live_format_range("Book1", "A1:C1", {"bold": True, "sparkle": True})
+        self.sheet.Range.assert_not_called()
+
+    def test_a_bad_colour_changes_nothing(self):
+        with self.assertRaisesRegex(OfficeAutomationError, "red"):
+            office_live.live_format_range("Book1", "A1:C1", {"color": "red"})
+
+    def test_builds_a_chart_with_a_title(self):
+        chart = self.sheet.Shapes = MagicMock()
+        self.sheet.Cells = MagicMock()
+        office_live.live_create_chart("Book1", "A1:C1", "line", "Sales")
+        self.sheet.Cells.assert_called_once_with(1, 5)
+        args = chart.AddChart2.call_args.args
+        self.assertEqual(args[1], office_live.CHART_TYPES["line"])
+        built = chart.AddChart2.return_value.Chart
+        built.SetSourceData.assert_called_once_with(self.area)
+        self.assertEqual(built.ChartTitle.Text, "Sales")
+
+    def test_an_unknown_chart_type_changes_nothing(self):
+        self.sheet.Shapes = MagicMock()
+        with self.assertRaises(OfficeAutomationError):
+            office_live.live_create_chart("Book1", "A1:C1", "donut-3d")
+        self.sheet.Shapes.AddChart2.assert_not_called()
 
 
 class PivotTests(LiveTestCase):
@@ -310,6 +385,14 @@ class SaveTests(LiveTestCase):
             office_live.live_save("excel", "Book1", str(self.folder / "blocked.xlsx"))
         workbook.SaveAs.assert_not_called()
 
+    def test_a_read_only_copy_can_be_saved_to_a_new_path(self):
+        workbook = fake_workbook("C:\\folder\\book.xlsx")
+        workbook.ReadOnly = True
+        self.connect_to(fake_excel(workbook))
+        target = self.folder / "copy.xlsx"
+        office_live.live_save("excel", "book.xlsx", str(target))
+        workbook.SaveAs.assert_called_once_with(str(target.resolve()))
+
     def test_a_read_only_copy_is_a_plain_error(self):
         workbook = fake_workbook("C:\\folder\\book.xlsx")
         workbook.ReadOnly = True
@@ -389,8 +472,50 @@ def fake_word(*documents):
     return word
 
 
+class FakeFind:
+    def __init__(self, text_range):
+        self.text_range = text_range
+
+    def Execute(self, find, *_options):
+        document = self.text_range.document
+        wanted = find.replace("^p", "\r").replace("^^", "^").casefold()
+        document.find_lengths.append(len(find))
+        at = document.text.casefold().find(wanted, self.text_range.Start, self.text_range.End)
+        if at < 0:
+            return False
+        self.text_range.Start, self.text_range.End = at, at + len(wanted)
+        return True
+
+
+class FakeTextRange:
+    """A span of a document, with Word's habit of a range following the text it was given."""
+
+    def __init__(self, document, start, end):
+        self.document = document
+        self.Start, self.End = start, end
+        self.Find = FakeFind(self)
+        self.Font = MagicMock()
+        self.ParagraphFormat = MagicMock()
+        document.ranges.append(self)
+
+    @property
+    def Text(self):
+        return self.document.text[self.Start:self.End]
+
+    @Text.setter
+    def Text(self, value):
+        document = self.document
+        document.text = document.text[:self.Start] + value + document.text[self.End:]
+        self.End = self.Start + len(value)
+
+
 def fake_document(full_name):
     document = fake_workbook(full_name)
+    document.text = "Dear team\r"
+    document.ranges = []
+    document.find_lengths = []
+    document.Range = lambda start, end: FakeTextRange(document, start, end)
+    type(document.Content).End = property(lambda _self: len(document.text))
     document.Content.Text = "Dear team\r"
     return document
 
@@ -412,16 +537,73 @@ class WordTests(LiveTestCase):
         office_live.live_edit("word", "Document1", [{"action": "insert", "text": "Hello", "where": "start"}])
         self.document.Content.InsertBefore.assert_called_once_with("Hello")
 
+    def replace(self, find, replacement):
+        return office_live.live_edit("word", "Document1", [{"action": "replace", "find": find, "replace": replacement}])
+
     def test_replaces_every_match(self):
-        self.document.Content.Find.Execute.return_value = True
-        office_live.live_edit("word", "Document1", [{"action": "replace", "find": "team", "replace": "all"}])
-        arguments = self.document.Content.Find.Execute.call_args.args
-        self.assertEqual((arguments[0], arguments[9], arguments[10]), ("team", "all", office_live.WD_REPLACE_ALL))
+        self.document.text = "one team, two team\r"
+        self.replace("team", "crew")
+        self.assertEqual(self.document.text, "one crew, two crew\r")
+
+    def test_a_replacement_containing_the_text_doesnt_loop(self):
+        self.document.text = "team\r"
+        self.replace("team", "team team")
+        self.assertEqual(self.document.text, "team team\r")
+
+    def test_long_text_is_replaced_past_word_s_255_character_limit(self):
+        long_text = "word " * 200
+        self.document.text = f"Start {long_text}end\r"
+        self.replace(long_text, "short " + "new " * 100)
+        self.assertEqual(self.document.text, "Start short " + "new " * 100 + "end\r")
+        self.assertLessEqual(max(self.document.find_lengths), 255)
+
+    def test_text_that_only_starts_the_same_is_left_alone(self):
+        opening = "same " * 40
+        self.document.text = f"{opening}other\r{opening}wanted\r"
+        self.replace(f"{opening}wanted", "done")
+        self.assertEqual(self.document.text, f"{opening}other\rdone\r")
+
+    def test_new_lines_mean_paragraphs(self):
+        self.document.text = "one\rtwo\r"
+        self.replace("one\ntwo", "first\nsecond")
+        self.assertEqual(self.document.text, "first\rsecond\r")
+
+    def test_a_caret_is_plain_text(self):
+        self.document.text = "2^10\r"
+        self.replace("2^10", "1024")
+        self.assertEqual(self.document.text, "1024\r")
 
     def test_a_replace_that_finds_nothing_says_so(self):
-        self.document.Content.Find.Execute.return_value = False
-        with self.assertRaisesRegex(OfficeAutomationError, "team"):
-            office_live.live_edit("word", "Document1", [{"action": "replace", "find": "team", "replace": "all"}])
+        with self.assertRaisesRegex(OfficeAutomationError, "absent"):
+            self.replace("absent", "all")
+
+    def test_a_failed_edit_says_what_already_happened(self):
+        with self.assertRaisesRegex(OfficeAutomationError, "1 edit before"):
+            office_live.live_edit("word", "Document1", [{"action": "insert", "text": "a"}, {"action": "replace", "find": "absent", "replace": "b"}])
+
+    def test_formats_the_matching_text(self):
+        office_live.live_edit("word", "Document1", [{"action": "format", "find": "team", "bold": True, "underline": True, "size": 14, "color": "#FF0000", "align": "left"}])
+        styled = self.document.ranges[0]
+        self.assertIs(styled.Font.Bold, True)
+        self.assertEqual(styled.Font.Underline, 1)
+        self.assertEqual(styled.Font.Size, 14)
+        self.assertEqual(styled.Font.Color, 0x0000FF)
+        self.assertEqual(styled.ParagraphFormat.Alignment, office_live.WD_ALIGN["left"])
+
+    def test_formatting_without_find_covers_the_document(self):
+        office_live.live_edit("word", "Document1", [{"action": "format", "align": "left"}])
+        self.assertEqual(self.document.Content.ParagraphFormat.Alignment, office_live.WD_ALIGN["left"])
+
+    def test_a_format_with_nothing_to_do_stops_the_batch(self):
+        with self.assertRaises(OfficeAutomationError):
+            office_live.live_edit("word", "Document1", [{"action": "format", "find": "team"}])
+
+    def test_adds_a_table(self):
+        table = self.document.Tables.Add.return_value
+        office_live.live_edit("word", "Document1", [{"action": "table", "rows": [["Name", "Age"], ["Ann", 30]]}])
+        self.assertEqual(self.document.Tables.Add.call_args.args[1:], (2, 2))
+        table.Cell.assert_any_call(2, 2)
+        self.assertEqual(table.Cell.return_value.Range.Text, "30")
 
     def test_a_bad_edit_stops_the_whole_batch_first(self):
         with self.assertRaises(OfficeAutomationError):
@@ -488,6 +670,16 @@ class PowerPointTests(LiveTestCase):
     def test_a_slide_that_doesnt_exist_changes_nothing(self):
         with self.assertRaisesRegex(OfficeAutomationError, "slide 5"):
             office_live.live_edit("powerpoint", "Deck1", [{"action": "set_text", "slide": 5, "shape": 1, "text": "x"}])
+
+    def test_removes_a_slide(self):
+        slide = self.presentation.Slides(1)
+        office_live.live_edit("powerpoint", "Deck1", [{"action": "delete_slide", "slide": 1}])
+        slide.Delete.assert_called_once()
+
+    def test_a_slide_that_was_removed_cant_be_edited_later_in_the_batch(self):
+        with self.assertRaisesRegex(OfficeAutomationError, "slide 1"):
+            office_live.live_edit("powerpoint", "Deck1", [{"action": "delete_slide", "slide": 1}, {"action": "set_text", "slide": 1, "text": "x"}])
+        self.presentation.Slides(1).Delete.assert_not_called()
 
     def test_adds_a_slide(self):
         with patch("automation.office_live._add_slide", side_effect=lambda presentation: self.presentation.Slides_add(1, None)):

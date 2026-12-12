@@ -263,19 +263,26 @@ class WebAutomationGetContentSkill(SkillBase):
 
     @property
     def description(self) -> str:
-        return "Get the text content of the current page for LLM analysis (truncated to 10000 chars)."
+        return ("Get the text of the current page, 10000 characters at a time. "
+                "When next_offset is not null there is more: call again with that offset, and read to the end before using a table or list.")
 
     @property
     def parameters(self) -> dict[str, Any]:
         return {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "offset": {
+                    "type": "integer",
+                    "description": "Character to start from (default: 0)",
+                    "default": 0,
+                },
+            },
         }
 
     async def execute(self, **kwargs: Any) -> SkillResult:
         try:
             orchestrator = _get_orchestrator()
-            result = await orchestrator.execute_web_action("get_page_content")
+            result = await orchestrator.execute_web_action("get_page_content", offset=kwargs.get("offset", 0))
             if result.get("success"):
                 return SkillResult.success(result)
             return SkillResult.failure(result.get("error", "Get content failed"))

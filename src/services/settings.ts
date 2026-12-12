@@ -5,9 +5,10 @@ import { isTauri, postJson, sidecarJson } from "../lib/sidecar";
 
 export interface VoiceSettings {
   voice_enabled: boolean;
+  input_device: string;
   wake_word: string;
   wake_word_enabled: boolean;
-  porcupine_access_key: string;
+  wake_word_sensitivity: number;
   stt_model: string;
   stt_language: string;
   tts_engine: string;
@@ -56,9 +57,10 @@ export const DEFAULT_SETTINGS: Settings = {
   default_model: DEFAULT_MODEL,
   voice: {
     voice_enabled: false,
-    wake_word: "jarvis",
+    input_device: "",
+    wake_word: "hey_jarvis",
     wake_word_enabled: false,
-    porcupine_access_key: "",
+    wake_word_sensitivity: 0.5,
     stt_model: "tiny",
     stt_language: "en",
     tts_engine: "piper",

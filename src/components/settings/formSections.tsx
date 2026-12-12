@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { AutomationSettings, ProfileSettings, Settings, VoiceSettings } from "../../services/settings";
+import { getVoiceStatus, listMicrophones, type VoiceStatus } from "../../services/voice";
 import { SelectField, SettingsSection, TextAreaField, TextField, Toggle } from "../fields";
 import { ModelPicker } from "../ModelPicker";
 import { AccountsSection } from "./AccountsSection";
-import { CLOUD_VOICES, LANGUAGES, PIPER_VOICES, STT_MODELS, TTS_ENGINES, WAKE_WORDS, option } from "./options";
+import { CLOUD_VOICES, DEFAULT_WAKE_WORD, LANGUAGES, PIPER_VOICES, STT_MODELS, TTS_ENGINES, WAKE_WORDS, option, wakeWordOption } from "./options";
 
 export type SettingsErrors = Partial<Record<"timeout", string>>;
 
@@ -67,26 +68,58 @@ export function ModelsSection({ settings, update }: Readonly<FormSectionProps>) 
 export function VoiceSection({ settings, update }: Readonly<FormSectionProps>) {
   const voice = settings.voice;
   const setVoice = (patch: Partial<VoiceSettings>) => update({ voice: { ...voice, ...patch } });
+  const [status, setStatus] = useState<VoiceStatus | null>(null);
+  const [microphones, setMicrophones] = useState<string[]>([]);
+  useEffect(() => {
+    getVoiceStatus().then(setStatus).catch(() => setStatus(null));
+    listMicrophones().then(setMicrophones).catch(() => setMicrophones([]));
+  }, []);
+  const wakeWords = status?.wake_word.choices?.map(wakeWordOption) ?? WAKE_WORDS;
+  const inputs = [...new Set(voice.input_device ? [...microphones, voice.input_device] : microphones)];
   return (
     <SettingsSection
       id="voice"
       title="Voice"
-      description="Talk to Tesseract and hear answers aloud. Requires the optional voice packages and, for the wake word, a free Picovoice access key."
+      description="Talk to Tesseract and hear answers aloud. Speech runs on this computer, and models download the first time they're used."
     >
+      {status?.deps_available === false && (
+        <p className="field-hint" role="status">
+          Voice packages aren't installed. In the sidecar folder, run <code>uv pip install -e ".[voice]"</code>, then restart Tesseract.
+        </p>
+      )}
       <Toggle label="Use voice" checked={voice.voice_enabled} onChange={(voice_enabled) => setVoice({ voice_enabled })} />
       {voice.voice_enabled && (
         <>
+          <SelectField
+            label="Microphone"
+            value={voice.input_device}
+            options={[option("", "System default"), ...inputs.map((name) => option(name, name))]}
+            onChange={(input_device) => setVoice({ input_device })}
+          />
           <Toggle label="Listen for a wake word" checked={voice.wake_word_enabled} onChange={(wake_word_enabled) => setVoice({ wake_word_enabled })} />
           {voice.wake_word_enabled && (
             <>
-              <SelectField label="Wake word" value={voice.wake_word} options={WAKE_WORDS} onChange={(wake_word) => setVoice({ wake_word })} />
-              <TextField
-                label="Picovoice access key"
-                secret
-                value={voice.porcupine_access_key}
-                onChange={(porcupine_access_key) => setVoice({ porcupine_access_key })}
-                hint="Free from console.picovoice.ai."
+              <SelectField
+                label="Wake word"
+                value={wakeWords.some((word) => word.value === voice.wake_word) ? voice.wake_word : DEFAULT_WAKE_WORD}
+                options={wakeWords}
+                onChange={(wake_word) => setVoice({ wake_word })}
               />
+              <div className="field">
+                <label className="field-label" htmlFor="wake-sensitivity">Wake word sensitivity</label>
+                <div className="range-row">
+                  <input
+                    id="wake-sensitivity"
+                    type="range"
+                    min={0.1}
+                    max={0.9}
+                    step={0.1}
+                    value={voice.wake_word_sensitivity ?? 0.5}
+                    onChange={(event) => setVoice({ wake_word_sensitivity: Number.parseFloat(event.target.value) })}
+                  />
+                  <output htmlFor="wake-sensitivity">{(voice.wake_word_sensitivity ?? 0.5).toFixed(1)}</output>
+                </div>
+              </div>
             </>
           )}
           <SelectField

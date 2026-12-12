@@ -100,7 +100,7 @@ class VoiceWiringTests(unittest.TestCase):
         created = []
 
         class FakeDetector:
-            def __init__(self, access_key, keywords, on_detected):
+            def __init__(self, access_key, keywords, on_detected, microphone):
                 self.on_detected = on_detected
                 self._running = False
                 created.append(self)
@@ -110,7 +110,7 @@ class VoiceWiringTests(unittest.TestCase):
                 return SkillResult.success({})
 
         skill = WakeWordSkill()
-        skill.load_settings(voice(wake_word="jarvis", porcupine_access_key="k"))
+        skill.load_settings(voice(wake_word="jarvis"))
         heard = []
         skill.set_detection_callback(heard.append)
         with patch.object(wake_word, "VOICE_DEPS_AVAILABLE", True), patch.object(wake_word, "WakeWordDetector", FakeDetector):

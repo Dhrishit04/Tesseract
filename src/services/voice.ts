@@ -11,10 +11,11 @@ interface ComponentStatus {
 }
 
 export interface VoiceStatus {
-  wake_word: ComponentStatus;
+  wake_word: ComponentStatus & { choices?: string[] };
   stt: ComponentStatus;
   tts: ComponentStatus;
   pipeline: { running?: boolean; processing?: boolean } | null;
+  start_error?: string;
   enabled: boolean;
   deps_available?: boolean;
 }
@@ -23,6 +24,10 @@ export interface VoiceCommandResponse {
   success: boolean;
   data?: { text?: string } & Record<string, unknown>;
   error?: string;
+}
+
+export async function listMicrophones(): Promise<string[]> {
+  return (await sidecarJson<{ microphones: string[] }>("/voice/microphones")).microphones;
 }
 
 function command(tauriCommand: string, path: string): Promise<VoiceCommandResponse> {

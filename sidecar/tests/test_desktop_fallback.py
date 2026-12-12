@@ -22,11 +22,15 @@ def automation(ocr: bool) -> DesktopAutomation:
     engine = DesktopAutomation(ocr_enabled=False)
     engine.ocr_enabled = ocr
     engine._current_window = window_without_element()
+    engine._window_handle = 7
     return engine
 
 
 @patch.object(desktop, "PYWINAUTO_AVAILABLE", True)
-@patch.object(desktop, "ImageGrab", SimpleNamespace(grab=lambda bbox=None: Image.new("RGB", (400, 300))))
+@patch.object(desktop, "ImageGrab", SimpleNamespace(grab=lambda bbox=None, all_screens=False: Image.new("RGB", (400, 300))))
+@patch.object(desktop, "window_exists", lambda _handle: True)
+@patch.object(desktop, "is_in_front", lambda _handle: True)
+@patch.object(desktop, "owns_point", lambda _handle, _x, _y: True)
 class DesktopFallbackTests(unittest.TestCase):
     def test_get_text_falls_back_to_ocr_when_accessibility_misses(self):
         fake_tesseract = SimpleNamespace(image_to_string=lambda _img: "  Invoice total 42  ")

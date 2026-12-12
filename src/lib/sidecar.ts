@@ -2,6 +2,9 @@
 
 export const SIDECAR_URL = import.meta.env.VITE_SIDECAR_URL ?? "http://127.0.0.1:8765";
 
+// A stuck sidecar must end in an error, not a screen that waits forever.
+const REQUEST_TIMEOUT_MS = 20000;
+
 /** True inside the desktop app; false when the UI runs in a plain browser (vite dev). */
 export function isTauri(): boolean {
   return "__TAURI_INTERNALS__" in window;
@@ -19,6 +22,7 @@ export async function sidecarJson<T>(path: string, init?: RequestInit): Promise<
   let response: Response;
   try {
     response = await fetch(`${SIDECAR_URL}${path}`, {
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       ...init,
       headers: { "Content-Type": "application/json", ...init?.headers },
     });

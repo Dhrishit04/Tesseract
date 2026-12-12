@@ -57,7 +57,8 @@ class OfficeLiveReadRangeSkill(SkillBase):
 
     @property
     def description(self) -> str:
-        return "Read cells from a workbook open in Excel, including unsaved changes. Without an address, reads the used range."
+        return ("Read cells from a workbook already open in Excel, including unsaved changes. Without an address, reads the used range. "
+                "A workbook that isn't open needs office.live_open first.")
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -103,6 +104,83 @@ class OfficeLiveWriteRangeSkill(SkillBase):
 
     async def execute(self, **kwargs: Any) -> SkillResult:
         return await _call("live_write_range", kwargs.get("workbook"), kwargs.get("start", ""), kwargs.get("rows", []), kwargs.get("sheet"))
+
+
+class OfficeLiveFormatRangeSkill(SkillBase):
+    approval_title = "Format cells"
+
+    def approval_summary(self, arguments: dict) -> str:
+        return f"Format {arguments.get('address', '')} in {arguments.get('workbook') or 'the active workbook'}, not saved yet"
+
+    @property
+    def name(self) -> str:
+        return "office.live_format_range"
+
+    @property
+    def description(self) -> str:
+        return "Format cells in a workbook open in Excel. Does not save."
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "workbook": WORKBOOK,
+                "address": {"type": "string", "description": "Range such as A1:D1 or Data!A1:D1"},
+                "sheet": {"type": "string"},
+                "settings": {
+                    "type": "object",
+                    "description": "Any of these. Colours are written like #1F4E79.",
+                    "properties": {
+                        "bold": {"type": "boolean"},
+                        "italic": {"type": "boolean"},
+                        "underline": {"type": "boolean"},
+                        "size": {"type": "number"},
+                        "font": {"type": "string"},
+                        "color": {"type": "string"},
+                        "fill": {"type": "string", "description": "Cell background"},
+                        "number_format": {"type": "string", "description": "Excel format, such as #,##0.00 or 0%"},
+                        "align": {"type": "string", "enum": ["left", "center", "right"]},
+                        "autofit": {"type": "boolean", "description": "Fit column widths to their contents"},
+                    },
+                },
+            },
+            "required": ["address", "settings"],
+        }
+
+    async def execute(self, **kwargs: Any) -> SkillResult:
+        return await _call("live_format_range", kwargs.get("workbook"), kwargs.get("address", ""), kwargs.get("settings", {}), kwargs.get("sheet"))
+
+
+class OfficeLiveCreateChartSkill(SkillBase):
+    approval_title = "Add a chart"
+
+    def approval_summary(self, arguments: dict) -> str:
+        return f"Add a {arguments.get('chart_type', 'column')} chart of {arguments.get('source', '')} to {arguments.get('workbook') or 'the active workbook'}, not saved yet"
+
+    @property
+    def name(self) -> str:
+        return "office.live_create_chart"
+
+    @property
+    def description(self) -> str:
+        return "Add a chart of a range to its sheet, beside the data, in a workbook open in Excel. Does not save."
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "workbook": WORKBOOK,
+                "source": {"type": "string", "description": "Range with its header row, such as Data!A1:B13"},
+                "chart_type": {"type": "string", "enum": ["column", "bar", "line", "pie", "area", "scatter"]},
+                "title": {"type": "string"},
+            },
+            "required": ["source"],
+        }
+
+    async def execute(self, **kwargs: Any) -> SkillResult:
+        return await _call("live_create_chart", kwargs.get("workbook"), kwargs.get("source", ""), kwargs.get("chart_type", "column"), kwargs.get("title"))
 
 
 class OfficeLiveCreatePivotSkill(SkillBase):
@@ -178,7 +256,8 @@ class OfficeLiveReadSkill(SkillBase):
 
     @property
     def description(self) -> str:
-        return "Read the text of a document open in Word or the slides open in PowerPoint, including unsaved changes."
+        return ("Read the text of a document already open in Word or the slides open in PowerPoint, including unsaved changes. "
+                "One that isn't open needs office.live_open first.")
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -200,8 +279,10 @@ class OfficeLiveEditSkill(SkillBase):
 
     @property
     def description(self) -> str:
-        return ("Edit a document open in Word or PowerPoint. Does not save. Word edits: {action: insert, text, where: start or end} "
-                "and {action: replace, find, replace}. PowerPoint edits: {action: add_slide, title, body} and {action: set_text, slide, shape, text}.")
+        return ("Edit a document open in Word or PowerPoint. Does not save. Word edits: {action: insert, text, where: start or end}; "
+                "{action: replace, find, replace} for text of any length; {action: table, rows}; and {action: format, find, bold, italic, underline, "
+                "size, font, color: #1F4E79, align: left, center, right or justify, style: a Word style name}, where without find it covers the whole document. "
+                "PowerPoint edits: {action: add_slide, title, body}, {action: set_text, slide, shape, text} and {action: delete_slide, slide}.")
 
     @property
     def parameters(self) -> dict[str, Any]:

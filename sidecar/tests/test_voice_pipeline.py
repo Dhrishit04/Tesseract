@@ -34,7 +34,11 @@ class FakeSTT:
         self.text = text
         self.stt = SimpleNamespace(_recording=False)
 
-    async def start_recording(self):
+    async def initialize(self):
+        self.log.append("prepare_stt")
+        return SkillResult.success({})
+
+    async def start_recording(self, **_options):
         self.log.append("record")
         return SkillResult.success({})
 
@@ -47,6 +51,9 @@ class FakeTTS:
     def __init__(self, log):
         self.log = log
         self.spoken = []
+
+    async def initialize(self):
+        return SkillResult.success({})
 
     async def speak(self, text):
         self.log.append("speak")
@@ -91,7 +98,7 @@ class VoicePipelineTests(unittest.TestCase):
 
         log, tts, loops, server_loop = asyncio.run(scenario())
 
-        self.assertEqual(log, ["listen", "stop_listen", "record", "transcribe", "llm", "speak", "listen"])
+        self.assertEqual(log, ["prepare_stt", "listen", "stop_listen", "record", "transcribe", "llm", "speak", "listen"])
         self.assertEqual(tts.spoken, ["answer to what is on my calendar"])
         self.assertEqual(loops, [server_loop])
 
@@ -123,12 +130,85 @@ class VoicePipelineTests(unittest.TestCase):
         self.assertEqual(len(tts.spoken), 1)
         self.assertIn("sorry", tts.spoken[0].lower())
 
+    def test_start_fails_without_listening_when_speech_model_cannot_load(self):
+        async def scenario():
+            pipeline, log, _, _, _ = build_pipeline()
+
+            async def broken():
+                return SkillResult.failure("no disk space")
+
+            pipeline._stt_skill.initialize = broken
+            return await pipeline.start(), log, pipeline.is_running
+
+        result, log, running = asyncio.run(scenario())
+
+        self.assertFalse(result.success)
+        self.assertIn("no disk space", result.error)
+        self.assertNotIn("listen", log)
+        self.assertFalse(running)
+
     def test_start_reports_missing_dependencies(self):
         with patch.object(pipeline_module, "VOICE_DEPS_AVAILABLE", False):
             result = asyncio.run(VoicePipeline().start())
 
         self.assertFalse(result.success)
         self.assertIn("pip install", result.error)
+
+
+class SyncWithSettingsTests(unittest.TestCase):
+    def sync(self, voice, running=False, processing=False, rebuild=False, start=None):
+        import server
+
+        pipeline = SimpleNamespace(is_running=running, is_processing=processing, calls=[])
+
+        async def fake_start():
+            pipeline.calls.append("start")
+            pipeline.is_running = True
+            return start or SkillResult.success({})
+
+        async def fake_stop():
+            pipeline.calls.append("stop")
+            pipeline.is_running = False
+
+        pipeline.start, pipeline.stop = fake_start, fake_stop
+        with patch.object(server, "get_pipeline", return_value=pipeline), patch.object(server, "VOICE_DEPS_AVAILABLE", True), \
+                patch.object(server, "load_settings", return_value={"voice": voice}), patch.object(server, "_voice_start_error", ""), \
+                patch.object(server, "get_wake_word_skill", return_value=SimpleNamespace(_rebuild_pending=rebuild)), patch.object(server, "_voice_skills"):
+            asyncio.run(server._sync_voice_pipeline())
+            return pipeline.calls, server._voice_start_error
+
+    ON = {"voice_enabled": True, "wake_word_enabled": True}
+
+    def test_starts_when_switched_on(self):
+        self.assertEqual(self.sync(self.ON)[0], ["start"])
+
+    def test_stays_off_without_the_wake_word(self):
+        self.assertEqual(self.sync({"voice_enabled": True})[0], [])
+
+    def test_stops_when_switched_off(self):
+        self.assertEqual(self.sync({"voice_enabled": False}, running=True)[0], ["stop"])
+
+    def test_restarts_to_pick_up_new_wake_settings(self):
+        self.assertEqual(self.sync(self.ON, running=True, rebuild=True)[0], ["stop", "start"])
+
+    def test_leaves_a_turn_in_progress_alone(self):
+        self.assertEqual(self.sync({"voice_enabled": False}, running=True, processing=True)[0], [])
+
+    def test_keeps_the_reason_it_could_not_start(self):
+        self.assertEqual(self.sync(self.ON, start=SkillResult.failure("no microphone"))[1], "no microphone")
+
+
+class StartupLoadTests(unittest.TestCase):
+    def test_voice_libraries_load_before_the_server_only_when_voice_is_on(self):
+        import main
+
+        with patch.object(main, "load_settings", return_value={"voice": {"voice_enabled": False}}), patch("builtins.__import__") as imported:
+            main.load_voice_libraries()
+        imported.assert_not_called()
+
+        with patch.object(main, "load_settings", return_value={"voice": {"voice_enabled": True}}), patch("builtins.__import__") as imported:
+            main.load_voice_libraries()
+        self.assertEqual([call.args[0] for call in imported.call_args_list], ["faster_whisper", "openwakeword.model", "sounddevice"])
 
 
 if __name__ == "__main__":

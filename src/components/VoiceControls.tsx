@@ -16,12 +16,15 @@ interface VoiceControlsProps {
   onOpenSettings: () => void;
 }
 
-type VoicePhase = "unavailable" | "idle" | "listening" | "recording" | "speaking";
+const STATUS_POLL_MS = 1000;
+
+type VoicePhase = "unavailable" | "idle" | "preparing" | "listening" | "recording" | "speaking";
 
 function phaseOf(status: VoiceStatus | null): VoicePhase {
   if (!status?.enabled || status.deps_available === false) return "unavailable";
   if (status.tts.playing) return "speaking";
   if (status.stt.recording) return "recording";
+  if (status.pipeline?.running && !status.pipeline.processing && !status.wake_word.active) return "preparing";
   if (status.pipeline?.running || status.wake_word.active) return "listening";
   return "idle";
 }
@@ -70,6 +73,13 @@ export function VoiceControls({ onTranscription, onOpenSettings }: Readonly<Voic
 
   const phase = phaseOf(status);
 
+  // The wake word starts turns on its own, so nothing else tells this view that the state moved on.
+  useEffect(() => {
+    if (!status?.pipeline?.running) return;
+    const timer = setInterval(() => void refresh(), STATUS_POLL_MS);
+    return () => clearInterval(timer);
+  }, [status?.pipeline?.running, refresh]);
+
   if (phase === "unavailable") {
     const hint = status?.deps_available === false
       ? "Voice packages are not installed on this machine."
@@ -99,6 +109,7 @@ export function VoiceControls({ onTranscription, onOpenSettings }: Readonly<Voic
           </button>
         </>
       )}
+      {phase === "preparing" && <span className="voice-state" role="status">Getting voice ready</span>}
       {phase === "listening" && (
         <>
           <span className="voice-state" role="status">Listening</span>
@@ -120,7 +131,7 @@ export function VoiceControls({ onTranscription, onOpenSettings }: Readonly<Voic
           Stop speaking
         </button>
       )}
-      {error && <span className="field-error" role="alert">{error}</span>}
+      {(error || status?.start_error) && <span className="field-error" role="alert">{error || status?.start_error}</span>}
     </div>
   );
 }

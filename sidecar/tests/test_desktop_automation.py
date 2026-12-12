@@ -2,13 +2,27 @@
 
 import asyncio
 import itertools
+import os
+import subprocess
+import sys
+import threading
+import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from PIL import Image
+
 from automation import desktop
 from automation.desktop import DesktopAutomation, parse_keys
-from skills.desktop_automation import DesktopAutomationPressKeysSkill, DesktopAutomationScrollSkill, DesktopAutomationWaitForSkill
+from skills.desktop_automation import (
+    DesktopAutomationFindElementsSkill,
+    DesktopAutomationOCRSkill,
+    DesktopAutomationPressKeysSkill,
+    DesktopAutomationScrollSkill,
+    DesktopAutomationWaitForSkill,
+)
 
 
 def engine_on_window(handle=7) -> DesktopAutomation:
@@ -17,6 +31,15 @@ def engine_on_window(handle=7) -> DesktopAutomation:
     engine._current_window = MagicMock()
     engine._current_window.rectangle.return_value = SimpleNamespace(left=0, top=0, right=100, bottom=50)
     return engine
+
+
+class DpiModeTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_positions_and_screenshots_share_one_scale_on_every_screen(self):
+        check = ("from automation import desktop; import ctypes; mode = ctypes.c_int(); "
+                 "ctypes.windll.shcore.GetProcessDpiAwareness(None, ctypes.byref(mode)); print(mode.value)")
+        output = subprocess.run([sys.executable, "-c", check], capture_output=True, text=True, cwd=Path(desktop.__file__).parent.parent)
+        self.assertEqual(output.stdout.strip(), "2")
 
 
 class ParseKeysTests(unittest.TestCase):
@@ -109,7 +132,73 @@ class TargetWindowTests(unittest.TestCase):
         with patch.object(desktop, "is_in_front", return_value=True), patch.object(desktop, "owns_point", return_value=True), \
                 patch.object(desktop.time, "sleep"), patch.object(desktop, "send_keys", create=True) as send:
             engine.type_text("50% (\u00e9)\nnext", coordinates=(1, 2))
-        send.assert_called_once_with("50{%} {(}\u00e9{)}\nnext", with_spaces=True, with_tabs=True, with_newlines=True)
+        send.assert_called_once_with("50{%} {(}\u00e9{)}\nnext", pause=desktop.TYPE_PAUSE, with_spaces=True, with_tabs=True, with_newlines=True)
+
+    def test_text_without_a_target_goes_where_the_cursor_is(self, _exists):
+        with patch.object(desktop, "is_in_front", return_value=True), patch.object(desktop, "send_keys", create=True) as send:
+            result = engine_on_window().type_text("hello")
+        self.assertTrue(result["success"])
+        send.assert_called_once()
+        self.gui.click.assert_not_called()
+
+    def test_text_without_a_target_needs_a_window(self, _exists):
+        with patch.object(desktop, "send_keys", create=True) as send:
+            self.assertFalse(DesktopAutomation().type_text("hello")["success"])
+        send.assert_not_called()
+
+    def test_a_point_from_a_screenshot_lands_on_the_same_spot_on_screen(self, _exists):
+        # The window sits on the second screen and the model saw the picture at half size.
+        engine = engine_on_window()
+        engine._shot = (1920, 100, 2.0)
+        with patch.object(desktop, "is_in_front", return_value=True), patch.object(desktop, "owns_point", return_value=True):
+            engine.click_element(coordinates=(10, 20), from_screenshot=True)
+        self.gui.click.assert_called_once_with(1940, 140)
+
+    def test_a_point_from_a_screenshot_needs_a_screenshot(self, _exists):
+        with patch.object(desktop, "is_in_front", return_value=True), patch.object(desktop, "owns_point", return_value=True):
+            result = engine_on_window().click_element(coordinates=(10, 20), from_screenshot=True)
+        self.assertFalse(result["success"])
+        self.gui.click.assert_not_called()
+
+    def test_screen_coordinates_are_left_alone(self, _exists):
+        engine = engine_on_window()
+        engine._shot = (1920, 100, 2.0)
+        with patch.object(desktop, "is_in_front", return_value=True), patch.object(desktop, "owns_point", return_value=True):
+            engine.click_element(coordinates=(10, 20))
+        self.gui.click.assert_called_once_with(10, 20)
+
+    def test_a_screenshot_reaches_every_screen_and_remembers_where_it_was(self, _exists):
+        engine = engine_on_window()
+        engine._current_window.rectangle.return_value = SimpleNamespace(left=1920, top=0, right=5056, bottom=1000)
+        with patch.object(desktop, "is_in_front", return_value=True), patch.object(desktop, "ImageGrab") as grab:
+            grab.grab.return_value = Image.new("RGB", (3136, 1000))
+            result = engine.screenshot()
+        self.assertTrue(grab.grab.call_args.kwargs["all_screens"])
+        self.assertEqual(engine._shot, (1920, 0, 2.0))
+        self.assertIn("from_screenshot", result["note"])
+
+    def test_a_covered_element_is_not_clicked(self, _exists):
+        engine = engine_on_window()
+        element = MagicMock()
+        element.rectangle.return_value = SimpleNamespace(left=0, top=0, right=10, bottom=10)
+        with patch.object(desktop, "is_in_front", return_value=True), patch.object(desktop, "owns_point", return_value=False), \
+                patch.object(engine, "_find_element", return_value=element):
+            result = engine.click_element(name="Allow")
+        self.assertFalse(result["success"])
+        element.click_input.assert_not_called()
+
+    def test_tesseract_itself_is_never_a_target(self, _exists):
+        with patch.object(desktop, "is_tesseract", return_value=True), patch.object(desktop, "Desktop"), \
+                patch.object(desktop, "is_in_front", return_value=True), patch.object(desktop, "owns_point", return_value=True):
+            engine = DesktopAutomation()
+            pressed = engine.press_keys("enter", handle=9)
+            clicked = engine.click_element(coordinates=(1, 2), handle=9)
+            focused = engine.focus_window(handle=9)
+        for result in (pressed, clicked, focused):
+            self.assertFalse(result["success"])
+            self.assertIn("own window", result["error"])
+        self.gui.hotkey.assert_not_called()
+        self.gui.click.assert_not_called()
 
     def test_a_window_screenshot_shows_the_chosen_window(self, _exists):
         engine = engine_on_window()
@@ -150,9 +239,11 @@ class TargetWindowTests(unittest.TestCase):
         self.assertEqual(engine._window_handle, 9)
 
     def test_scroll_lands_in_the_middle_of_the_window(self, _exists):
-        with patch.object(desktop, "is_in_front", return_value=True):
+        with patch.object(desktop, "is_in_front", return_value=True), patch.object(desktop, "owns_point", return_value=True):
             engine_on_window().scroll(-3)
-        self.gui.scroll.assert_called_once_with(-3, 50, 25)
+        # pyautogui ignores the position on Windows and passes the amount on raw, where a wheel click is 120.
+        self.gui.moveTo.assert_called_once_with(50, 25)
+        self.gui.scroll.assert_called_once_with(-360)
 
 
 @patch.object(desktop, "PYWINAUTO_AVAILABLE", True)
@@ -183,10 +274,61 @@ class FindWindowTests(unittest.TestCase):
         self.find("Notepad", [window])
         window.set_focus.assert_called_once()
 
+    def test_tesseract_is_left_out_of_the_matches(self):
+        windows = [self.fake_window(1, "Tesseract AI Agent"), self.fake_window(2, "Tesseract - Visual Studio Code")]
+        with patch.object(desktop, "is_tesseract", side_effect=lambda handle: handle == 1):
+            result, _ = self.find("Tesseract", windows)
+        self.assertEqual(result["window"]["handle"], 2)
+        windows[0].set_focus.assert_not_called()
+
     def test_same_named_windows_are_all_reported(self):
         result, _ = self.find("Budget", [self.fake_window(1, "Budget - Excel"), self.fake_window(2, "Budget - Word")])
         self.assertEqual(result["window"]["handle"], 1)
         self.assertEqual(result["other_matches"], [{"handle": 2, "title": "Budget - Word"}])
+
+
+@patch.object(desktop, "PYWINAUTO_AVAILABLE", True)
+class ElementSearchTests(unittest.TestCase):
+    def element(self, text, control_type="Button"):
+        element = MagicMock()
+        element.window_text.return_value = text
+        element.element_info.control_type = control_type
+        element.element_info.automation_id = ""
+        element.class_name.return_value = ""
+        element.rectangle.return_value = SimpleNamespace(left=0, top=0, right=10, bottom=10)
+        return element
+
+    def test_finds_elements_by_part_of_their_name(self):
+        engine = engine_on_window()
+        engine._current_window.wrapper_object.return_value.descendants.return_value = [self.element("Play Song"), self.element("Pause")]
+        found = engine.find_elements(name="play")["elements"]
+        self.assertEqual([element["name"] for element in found], ["Play Song"])
+
+    def test_the_list_is_capped_and_says_so(self):
+        engine = engine_on_window()
+        engine._current_window.wrapper_object.return_value.descendants.return_value = [self.element("Row")] * (desktop.MAX_FOUND_ELEMENTS + 1)
+        result = engine.find_elements(name="row")
+        self.assertEqual(len(result["elements"]), desktop.MAX_FOUND_ELEMENTS)
+        self.assertTrue(result["truncated"])
+
+    def test_a_click_falls_back_to_part_of_the_name(self):
+        engine = engine_on_window()
+        exact, loose = MagicMock(), MagicMock()
+        exact.exists.return_value = False
+        engine._current_window.child_window.side_effect = [exact, loose]
+        self.assertIs(engine._find_element({"title": "Play"}), loose)
+        self.assertEqual(engine._current_window.child_window.call_args.kwargs["title_re"], "(?i).*Play.*")
+
+    def test_several_matches_are_reported_not_guessed(self):
+        engine = engine_on_window()
+        engine._current_window.child_window.return_value.wrapper_object.side_effect = desktop.ElementAmbiguousError("two")
+        with self.assertRaisesRegex(desktop.AmbiguousElement, "More than one"):
+            engine._find_element({"title": "Play"})
+
+    def test_waiting_counts_several_matches_as_found(self):
+        engine = engine_on_window()
+        with patch.object(engine, "_find_element", side_effect=desktop.AmbiguousElement("two")):
+            self.assertTrue(engine.wait_check(name="Play")["found"])
 
 
 class WaitCheckTests(unittest.TestCase):
@@ -225,6 +367,25 @@ class SkillTests(unittest.TestCase):
 
     def test_wait_for_needs_something_to_wait_for(self):
         self.assertFalse(asyncio.run(DesktopAutomationWaitForSkill().execute()).success)
+
+    def test_actions_run_off_the_chat_s_thread(self):
+        threads = []
+        self.orchestrator.execute_desktop_action.side_effect = lambda *_a, **_k: threads.append(threading.current_thread()) or {"success": True}
+        asyncio.run(DesktopAutomationPressKeysSkill().execute(keys="enter"))
+        self.assertIsNot(threads[0], threading.main_thread())
+
+    def test_a_hung_app_doesnt_hang_the_chat(self):
+        self.orchestrator.execute_desktop_action.side_effect = lambda *_a, **_k: time.sleep(0.2)
+        with patch("skills.desktop_automation.ACTION_TIMEOUT", 0.01):
+            result = asyncio.run(DesktopAutomationPressKeysSkill().execute(keys="enter"))
+        self.assertFalse(result.success)
+        self.assertIn("didn't respond", result.error)
+
+    def test_reading_the_screen_with_ocr_asks_first(self):
+        self.assertTrue(DesktopAutomationOCRSkill().needs_approval())
+
+    def test_finding_elements_only_reads(self):
+        self.assertEqual(DesktopAutomationFindElementsSkill.kind, "read")
 
     def test_wait_for_only_reads(self):
         self.assertEqual(DesktopAutomationWaitForSkill.kind, "read")

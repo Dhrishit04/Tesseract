@@ -3,6 +3,8 @@
 import asyncio
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any
 
 from skills.skill_base import ScreenshotSkill, SkillBase, SkillResult
@@ -13,6 +15,9 @@ logger = logging.getLogger(__name__)
 
 WAIT_POLL = 0.25
 MAX_WAIT_SECONDS = 60
+ACTION_TIMEOUT = 120  # typing a long text takes a while
+# One thread keeps actions in order, and an action still queued when its wait ends never runs.
+_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="desktop")
 
 
 def _session() -> Any:
@@ -24,6 +29,15 @@ def _session() -> Any:
             raise RuntimeError("Automation is disabled in settings")
         orchestrator.start_desktop(ocr_enabled=policy["ocr_enabled"])
     return orchestrator
+
+
+async def _act(orchestrator: Any, action: str, **kwargs: Any) -> dict:
+    """One desktop action off the event loop, so a hung app can't freeze the chat or the approval buttons."""
+    work = partial(orchestrator.execute_desktop_action, action, **kwargs)
+    try:
+        return await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(_worker, work), ACTION_TIMEOUT)
+    except TimeoutError:
+        return {"success": False, "error": f"The app didn't respond within {ACTION_TIMEOUT} seconds. It may be hung or showing a dialog."}
 
 
 class DesktopAutomationFindWindowSkill(SkillBase):
@@ -76,7 +90,7 @@ class DesktopAutomationFindWindowSkill(SkillBase):
             if not orchestrator.desktop_active:
                 orchestrator.start_desktop(ocr_enabled=policy["ocr_enabled"])
 
-            result = orchestrator.execute_desktop_action("find_window", title=title, class_name=class_name, process_name=process_name)
+            result = await _act(orchestrator, "find_window", title=title, class_name=class_name, process_name=process_name)
             if result.get("success"):
                 return SkillResult.success(result)
             return SkillResult.failure(result.get("error", "Find window failed"))
@@ -118,7 +132,7 @@ class DesktopAutomationFocusWindowSkill(SkillBase):
             if not orchestrator.desktop_active:
                 return SkillResult.failure("Desktop automation not started. Call desktop_automation.find_window first.")
 
-            result = orchestrator.execute_desktop_action("focus_window", handle=handle)
+            result = await _act(orchestrator, "focus_window", handle=handle)
             if result.get("success"):
                 return SkillResult.success(result)
             return SkillResult.failure(result.get("error", "Focus window failed"))
@@ -138,7 +152,7 @@ class DesktopAutomationGetElementsSkill(SkillBase):
 
     @property
     def description(self) -> str:
-        return "Get the UI accessibility tree for the current window (up to specified depth)."
+        return "Get the UI accessibility tree for the current window (up to specified depth). To look for one control, find_elements is faster."
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -167,13 +181,54 @@ class DesktopAutomationGetElementsSkill(SkillBase):
             if not orchestrator.desktop_active:
                 return SkillResult.failure("Desktop automation not started. Call desktop_automation.find_window first.")
 
-            result = orchestrator.execute_desktop_action("get_ui_elements", max_depth=max_depth, include_children=include_children)
+            result = await _act(orchestrator, "get_ui_elements", max_depth=max_depth, include_children=include_children)
             if result.get("success"):
                 return SkillResult.success(result)
             return SkillResult.failure(result.get("error", "Get elements failed"))
         except Exception as e:
             logger.exception("Error getting UI elements")
             return SkillResult.failure(f"Error getting UI elements: {e}")
+
+
+class DesktopAutomationFindElementsSkill(SkillBase):
+    """Skill to search a window's controls at any depth."""
+
+    kind = "read"
+
+    @property
+    def name(self) -> str:
+        return "desktop_automation.find_elements"
+
+    @property
+    def description(self) -> str:
+        return ("Search the current window for controls whose name contains some text, however deep they sit, and get their "
+                "exact names and screen rectangles. Better than get_elements in big apps and those built on web pages.")
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Text the control's name contains, in any case",
+                },
+                "control_type": {
+                    "type": "string",
+                    "description": "Control type (e.g., 'Button', 'Edit')",
+                },
+            },
+        }
+
+    async def execute(self, **kwargs: Any) -> SkillResult:
+        try:
+            result = await _act(_session(), "find_elements", name=kwargs.get("name"), control_type=kwargs.get("control_type"))
+            if result.get("success"):
+                return SkillResult.success(result)
+            return SkillResult.failure(result.get("error", "Find elements failed"))
+        except Exception as e:
+            logger.exception("Error finding elements")
+            return SkillResult.failure(f"Error finding elements: {e}")
 
 
 class DesktopAutomationClickSkill(SkillBase):
@@ -187,7 +242,8 @@ class DesktopAutomationClickSkill(SkillBase):
 
     @property
     def description(self) -> str:
-        return "Click a UI element by name, control type, automation ID, or screen coordinates."
+        return ("Click a UI element by name, control type or automation ID, or a point. A name matches exactly, then as part of a name. "
+                "Coordinates are screen pixels; for a point read off a screenshot, also set from_screenshot.")
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -211,7 +267,11 @@ class DesktopAutomationClickSkill(SkillBase):
                     "items": {"type": "integer"},
                     "minItems": 2,
                     "maxItems": 2,
-                    "description": "Screen coordinates [x, y] to click (fallback to PyAutoGUI)",
+                    "description": "Point [x, y] to click",
+                },
+                "from_screenshot": {
+                    "type": "boolean",
+                    "description": "True when coordinates are a pixel in the last screenshot rather than a point on screen",
                 },
                 "handle": {
                     "type": "integer",
@@ -231,13 +291,15 @@ class DesktopAutomationClickSkill(SkillBase):
 
         try:
             orchestrator = _session()
-            result = orchestrator.execute_desktop_action(
+            result = await _act(
+                orchestrator,
                 "click",
                 handle=kwargs.get("handle"),
                 name=name,
                 control_type=control_type,
                 automation_id=automation_id,
                 coordinates=tuple(coordinates) if coordinates else None,
+                from_screenshot=bool(kwargs.get("from_screenshot")),
             )
             if result.get("success"):
                 return SkillResult.success(result)
@@ -258,7 +320,8 @@ class DesktopAutomationTypeSkill(SkillBase):
 
     @property
     def description(self) -> str:
-        return "Type text into a UI element by name, control type, automation ID, or at screen coordinates."
+        return ("Type text into a UI element by name, control type or automation ID, at a point, "
+                "or with none of those where the cursor already is in the current window.")
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -286,7 +349,11 @@ class DesktopAutomationTypeSkill(SkillBase):
                     "items": {"type": "integer"},
                     "minItems": 2,
                     "maxItems": 2,
-                    "description": "Screen coordinates [x, y] to click before typing (fallback to PyAutoGUI)",
+                    "description": "Point [x, y] to click before typing",
+                },
+                "from_screenshot": {
+                    "type": "boolean",
+                    "description": "True when coordinates are a pixel in the last screenshot rather than a point on screen",
                 },
                 "handle": {
                     "type": "integer",
@@ -306,12 +373,10 @@ class DesktopAutomationTypeSkill(SkillBase):
         if not text:
             return SkillResult.failure("text is required")
 
-        if not name and not control_type and not automation_id and not coordinates:
-            return SkillResult.failure("At least one search criterion (name, control_type, automation_id) or coordinates is required")
-
         try:
             orchestrator = _session()
-            result = orchestrator.execute_desktop_action(
+            result = await _act(
+                orchestrator,
                 "type",
                 handle=kwargs.get("handle"),
                 text=text,
@@ -319,6 +384,7 @@ class DesktopAutomationTypeSkill(SkillBase):
                 control_type=control_type,
                 automation_id=automation_id,
                 coordinates=tuple(coordinates) if coordinates else None,
+                from_screenshot=bool(kwargs.get("from_screenshot")),
             )
             if result.get("success"):
                 return SkillResult.success(result)
@@ -364,7 +430,7 @@ class DesktopAutomationPressKeysSkill(SkillBase):
 
     async def execute(self, **kwargs: Any) -> SkillResult:
         try:
-            result = _session().execute_desktop_action("press_keys", keys=kwargs.get("keys", ""), handle=kwargs.get("handle"))
+            result = await _act(_session(), "press_keys", keys=kwargs.get("keys", ""), handle=kwargs.get("handle"))
             if result.get("success"):
                 return SkillResult.success(result)
             return SkillResult.failure(result.get("error", "Press keys failed"))
@@ -409,7 +475,7 @@ class DesktopAutomationScrollSkill(SkillBase):
 
     async def execute(self, **kwargs: Any) -> SkillResult:
         try:
-            result = _session().execute_desktop_action("scroll", amount=kwargs.get("amount", 0), name=kwargs.get("name"), handle=kwargs.get("handle"))
+            result = await _act(_session(), "scroll", amount=kwargs.get("amount", 0), name=kwargs.get("name"), handle=kwargs.get("handle"))
             if result.get("success"):
                 return SkillResult.success(result)
             return SkillResult.failure(result.get("error", "Scroll failed"))
@@ -463,7 +529,7 @@ class DesktopAutomationWaitForSkill(SkillBase):
             orchestrator = _session()
             deadline = time.monotonic() + timeout
             while True:
-                result = orchestrator.execute_desktop_action("wait_check", name=name, title=title)
+                result = await _act(orchestrator, "wait_check", name=name, title=title)
                 if not result.get("success"):
                     return SkillResult.failure(result.get("error", "Wait failed"))
                 if result.get("found"):
@@ -522,7 +588,8 @@ class DesktopAutomationGetTextSkill(SkillBase):
             if not orchestrator.desktop_active:
                 return SkillResult.failure("Desktop automation not started. Call desktop_automation.find_window first.")
 
-            result = orchestrator.execute_desktop_action(
+            result = await _act(
+                orchestrator,
                 "get_text",
                 name=name,
                 control_type=control_type,
@@ -574,7 +641,7 @@ class DesktopAutomationScreenshotSkill(ScreenshotSkill):
 
         try:
             orchestrator = _session()
-            result = orchestrator.execute_desktop_action("screenshot", region=tuple(region) if region else None, full_screen=full_screen)
+            result = await _act(orchestrator, "screenshot", region=tuple(region) if region else None, full_screen=full_screen)
             if result.get("success"):
                 return SkillResult.success(result)
             return SkillResult.failure(result.get("error", "Screenshot failed"))
@@ -586,7 +653,8 @@ class DesktopAutomationScreenshotSkill(ScreenshotSkill):
 class DesktopAutomationOCRSkill(SkillBase):
     """Skill to extract text from screen region using OCR."""
 
-    kind = "read"
+    # A change, because like a screenshot it hands whatever is on screen to the model.
+    approval_title = "Read the screen with OCR"
 
     @property
     def name(self) -> str:
@@ -627,7 +695,7 @@ class DesktopAutomationOCRSkill(SkillBase):
             if not orchestrator.desktop_active:
                 return SkillResult.failure("Desktop automation not started. Call desktop_automation.find_window first.")
 
-            result = orchestrator.execute_desktop_action("ocr", region=tuple(region) if region else None, image_base64=image_base64)
+            result = await _act(orchestrator, "ocr", region=tuple(region) if region else None, image_base64=image_base64)
             if result.get("success"):
                 return SkillResult.success(result)
             return SkillResult.failure(result.get("error", "OCR failed"))
@@ -683,7 +751,7 @@ class DesktopAutomationResizeWindowSkill(SkillBase):
             if not orchestrator.desktop_active:
                 return SkillResult.failure("Desktop automation not started. Call desktop_automation.find_window first.")
 
-            result = orchestrator.execute_desktop_action("resize_window", handle=handle, width=width, height=height)
+            result = await _act(orchestrator, "resize_window", handle=handle, width=width, height=height)
             if result.get("success"):
                 return SkillResult.success(result)
             return SkillResult.failure(result.get("error", "Resize window failed"))
@@ -714,18 +782,7 @@ class DesktopAutomationListWindowsSkill(SkillBase):
 
     async def execute(self, **kwargs: Any) -> SkillResult:
         try:
-            policy = load_automation_policy()
-            if not policy["automation_enabled"]:
-                return SkillResult.failure("Automation is disabled in settings")
-            orchestrator = get_automation_orchestrator()
-            if not orchestrator.desktop_active:
-                # Can still list windows without an active session
-                from automation.desktop import get_desktop_automation
-                da = get_desktop_automation()
-                result = da.list_windows()
-            else:
-                result = orchestrator.execute_desktop_action("list_windows")
-
+            result = await _act(_session(), "list_windows")
             if result.get("success"):
                 return SkillResult.success(result)
             return SkillResult.failure(result.get("error", "List windows failed"))

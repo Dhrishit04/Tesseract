@@ -21,10 +21,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+voice-gpu = [
+    "nvidia-cublas-cu12",
+    "nvidia-cudnn-cu12==9.*",
+]
 voice = [
-    "pvporcupine>=3.0.0",
-    "whisper-cpp-python>=0.1.0",
-    "piper-tts>=1.0.0",
+    "openwakeword>=0.6.0",
+    "faster-whisper>=1.2.0",
+    "piper-tts>=1.8.0",
     "sounddevice>=0.4.6",
 ]
 google = [

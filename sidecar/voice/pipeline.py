@@ -90,7 +90,7 @@ class VoicePipeline:
         """Start the full voice pipeline (wake word → STT → LLM → TTS loop)."""
         if not VOICE_DEPS_AVAILABLE:
             return SkillResult.failure(
-                "Voice dependencies not available. Install with: pip install -e '.[voice]'"
+                "Voice packages aren't installed. Run: uv pip install -e \".[voice]\""
             )
 
         if self._running:
@@ -106,6 +106,17 @@ class VoicePipeline:
         self._running = True
         self._loop = asyncio.get_running_loop()
         self._emit_state("starting")
+        try:
+            # Spoken answers need the voice ready before the first one, not during it.
+            ready = await self._tts_skill.initialize()
+            # And a first download must not swallow the first thing the owner says.
+            if ready.success:
+                ready = await self._stt_skill.initialize()
+        except Exception as e:
+            ready = SkillResult.failure(str(e))
+        if not ready.success:
+            self._running = False
+            return SkillResult.failure(f"Couldn't get voice ready: {ready.error}")
 
         # Set wake word callback to trigger recording
         self._wake_word_skill.set_detection_callback(self._on_wake_word_detected)
@@ -159,39 +170,15 @@ class VoicePipeline:
             if self._wake_word_skill:
                 await self._wake_word_skill.stop_listening()
 
-            # 2. Start recording
-            self._emit_state("recording")
-            record_result = await self._stt_skill.start_recording()
-            if not record_result.success:
-                logger.error(f"Failed to start recording: {record_result.error}")
-                self._emit_state("error")
+            # 2-4. Record until the owner goes quiet, then transcribe
+            transcribed_text = await self._listen()
+            if transcribed_text is None:
                 return
-
-            # 3. Wait for silence detection to stop recording
-            #    The WhisperSTT._record_loop handles silence detection automatically.
-            #    We poll until recording stops.
-            max_wait = 35  # seconds (max_duration + buffer)
-            waited = 0
-            while self._stt_skill.stt and self._stt_skill.stt._recording and waited < max_wait:
-                await asyncio.sleep(0.2)
-                waited += 0.2
-
-            # 4. Stop recording and get transcription
-            self._emit_state("transcribing")
-            transcription_result = await self._stt_skill.stop_recording()
-
-            if not transcription_result.success:
-                logger.error(f"Transcription failed: {transcription_result.error}")
-                self._emit_state("error")
-                return
-
-            transcribed_text = transcription_result.data.get("text", "").strip()
             if not transcribed_text:
                 logger.info("Empty transcription, returning to listening")
                 self._emit_state("listening")
                 return
 
-            logger.info(f"Transcribed: {transcribed_text}")
             if self._on_transcription:
                 self._on_transcription(transcribed_text)
 
@@ -230,6 +217,38 @@ class VoicePipeline:
                 self._wake_word_skill.set_detection_callback(self._on_wake_word_detected)
                 await self._wake_word_skill.start_listening()
 
+    async def _listen(self, max_seconds: Optional[float] = None) -> Optional[str]:
+        """Record one utterance and return its text: empty when nothing was said, None when that failed."""
+        self._emit_state("recording")
+        record_result = await self._stt_skill.start_recording(max_seconds=max_seconds)
+        if not record_result.success:
+            logger.error(f"Failed to start recording: {record_result.error}")
+            self._emit_state("error")
+            return None
+
+        # WhisperSTT ends the recording itself once the owner goes quiet.
+        waited = 0
+        limit = (max_seconds or 30) + 5
+        while self._stt_skill.stt and self._stt_skill.stt._recording and waited < limit:
+            await asyncio.sleep(0.2)
+            waited += 0.2
+
+        self._emit_state("transcribing")
+        result = await self._stt_skill.stop_recording()
+        if not result.success:
+            logger.error(f"Transcription failed: {result.error}")
+            self._emit_state("error")
+            return None
+        return result.data.get("text", "").strip()
+
+    async def ask(self, question: str, max_seconds: Optional[float] = None) -> Optional[str]:
+        """Say something in the middle of a turn and listen for the answer."""
+        self._emit_state("speaking")
+        await self._tts_skill.speak(question)
+        answer = await self._listen(max_seconds)
+        self._emit_state("thinking")
+        return answer
+
     async def process_text_input(self, text: str) -> SkillResult:
         """Process a text input through the LLM → TTS pipeline (skip wake word + STT).
 
@@ -237,7 +256,7 @@ class VoicePipeline:
         """
         if not VOICE_DEPS_AVAILABLE:
             return SkillResult.failure(
-                "Voice dependencies not available. Install with: pip install -e '.[voice]'"
+                "Voice packages aren't installed. Run: uv pip install -e \".[voice]\""
             )
 
         if self._processing:

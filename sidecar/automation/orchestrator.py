@@ -100,6 +100,7 @@ class AutomationOrchestrator:
                 "find_window": self.desktop_automation.find_window,
                 "focus_window": self.desktop_automation.focus_window,
                 "get_ui_elements": self.desktop_automation.get_ui_elements,
+                "find_elements": self.desktop_automation.find_elements,
                 "click": self.desktop_automation.click_element,
                 "type": self.desktop_automation.type_text,
                 "get_text": self.desktop_automation.get_element_text,

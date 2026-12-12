@@ -2,8 +2,9 @@
 
 export const option = (value: string, label = value) => ({ value, label });
 
-export const WAKE_WORDS = ["jarvis", "alexa", "hey google", "hey siri", "computer", "bumblebee", "picovoice", "porcupine", "terminator"]
-  .map((word) => option(word, word.replace(/\b\w/g, (letter) => letter.toUpperCase())));
+export const DEFAULT_WAKE_WORD = "hey_jarvis";
+export const wakeWordOption = (word: string) => option(word, word.replace("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase()));
+export const WAKE_WORDS = [DEFAULT_WAKE_WORD, "alexa", "hey_mycroft", "hey_rhasspy"].map(wakeWordOption);
 export const STT_MODELS = [
   option("tiny", "Tiny, about 39 MB, fastest"),
   option("base", "Base, about 74 MB"),

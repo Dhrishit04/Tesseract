@@ -122,7 +122,9 @@ cd sidecar
 uv pip install -e ".[voice]"
 ```
 
-`whisper-cpp-python` needs a C++ build toolchain on Windows. The wake word needs a free access key from [console.picovoice.ai](https://console.picovoice.ai). Turn on **Settings > Voice**, then use **Listen for wake word** or **Dictate** in the workspace toolbar. If the packages are missing, the toolbar shows **Set up voice** and the rest of the app works normally.
+On an NVIDIA GPU, add `".[voice,voice-gpu]"` (a download of about 2 GB) and speech recognition runs many times faster.
+
+Speech runs on your computer with [openWakeWord](https://github.com/dscripka/openWakeWord), [faster-whisper](https://github.com/SYSTRAN/faster-whisper) and [Piper](https://github.com/OHF-Voice/piper1-gpl), and needs no account. Models download to `~/.tesseract/models` the first time they're used. The wake word is "Hey Jarvis" until you train "Hi Tessa" with `tools/wakeword/train.py`. Say a request and Tesseract asks aloud before any change; answer in your own words, and for something that can't be undone you get a moment to say "stop". Turn on **Settings > Voice**, then use **Listen for wake word** or **Dictate** in the workspace toolbar. If the packages are missing, the toolbar shows **Set up voice** and the rest of the app works normally.
 
 <img src="assets/readme/divider.svg" alt="" width="100%">
 
@@ -134,8 +136,8 @@ Automation is off by default. Turn it on in **Settings > Automation** to give th
 
 - drive a separate Chromium window (Playwright), hidden or visible
 - find any installed Windows app by name and open it, including Store apps
-- read and operate desktop apps through Windows UI Automation: click, type, press shortcuts, scroll and wait. Before each action it checks that the intended window is in front, and stops if it can't bring it back. When an app does not expose a control, Tesseract falls back to OCR (needs [Tesseract OCR](https://github.com/tesseract-ocr/tesseract) and the OCR setting). If both fail, it tells you what to do instead.
-- work inside open Excel, Word and PowerPoint documents through installed Office: read and write cells, build real PivotTables, edit text and slides. It attaches to what you have open, keeps your unsaved changes, never closes anything, and saves only when it calls the save tool. Macros in files it opens stay off.
+- read and operate desktop apps through Windows UI Automation: click, type, press shortcuts, scroll and wait. It works across screens, and can click a spot it saw in a screenshot. Before each action it checks that the intended window is in front, and stops if it can't bring it back. It never operates Tesseract's own window. When an app does not expose a control, Tesseract falls back to OCR (needs [Tesseract OCR](https://github.com/tesseract-ocr/tesseract) and the OCR setting). If both fail, it tells you what to do instead.
+- work inside open Excel, Word and PowerPoint documents through installed Office: read, write and format cells, build real PivotTables and charts, edit and format text, add tables and change slides. It attaches to what you have open, keeps your unsaved changes, never closes anything, and saves only when it calls the save tool. Macros in files it opens stay off.
 - read and edit Word, Excel and PowerPoint files without opening Office
 
 **Let the model see screenshots** in Settings > Automation is off by default. When it's on, Tesseract asks before each screenshot unless you chose **Always allow this**, and anything visible in it goes to your model provider. The model must support images.

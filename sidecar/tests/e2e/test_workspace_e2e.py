@@ -78,6 +78,7 @@ class WorkspaceEndToEndTests(unittest.TestCase):
         cls.patches = [
             patch.dict(os.environ, {"OPENROUTER_BASE_URL": f"http://127.0.0.1:{MOCK_PORT}/v1"}),
             patch("os.path.expanduser", return_value=cls.home.name),
+            patch("server._sync_voice_soon"),  # saving voice settings here must not open the real microphone
         ]
         for active in cls.patches:
             active.start()
@@ -355,6 +356,23 @@ class WorkspaceEndToEndTests(unittest.TestCase):
         import secret_store
 
         self.assertEqual(secret_store.get_secret("openrouter_api_key"), "sk-or-e2e")
+
+    def test_voice_settings_save_wake_word_and_sensitivity(self):
+        page = self.page
+        page.goto(f"{UI}/#/settings/voice")
+        page.get_by_label("Use voice").check()
+        page.get_by_label("Listen for a wake word").check()
+        wake_word = page.get_by_label("Wake word", exact=True)
+        self.assertEqual(wake_word.input_value(), "hey_jarvis")
+        self.assertEqual(page.get_by_text("Picovoice").count(), 0)
+        page.get_by_label("Wake word sensitivity").fill("0.8")
+        page.locator('output[for="wake-sensitivity"]').get_by_text("0.8").wait_for()
+        page.get_by_role("button", name="Save settings").click()
+        page.get_by_text("Settings saved").wait_for()
+
+        saved = json.loads(Path(self.home.name, ".tesseract", "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["voice"]["wake_word"], "hey_jarvis")
+        self.assertEqual(saved["voice"]["wake_word_sensitivity"], 0.8)
 
     def openrouter_card(self, page):
         return page.locator(".account-card").filter(has=page.get_by_role("heading", name="OpenRouter"))
