@@ -8,7 +8,10 @@ import weakref
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import pythoncom
+try:
+    import pythoncom
+except ImportError:
+    raise unittest.SkipTest("Office COM tests require Windows and pywin32")
 
 from automation import office_live
 from automation.office import OfficeAutomation, OfficeAutomationError
