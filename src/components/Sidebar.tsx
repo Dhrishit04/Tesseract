@@ -18,6 +18,7 @@ interface SidebarProps {
   status: ChatListStatus;
   activeId: string | null;
   settingsOpen: boolean;
+  extensionsOpen: boolean;
   query: string;
   sidecar: SidecarState;
   open: boolean;
@@ -191,7 +192,7 @@ function ChatList({ chats, status, activeId, query, onRename, onDelete, onRetry 
 }
 
 export function Sidebar(props: Readonly<SidebarProps>) {
-  const { query, sidecar, open, settingsOpen, onQuery, onNew, onClose } = props;
+  const { query, sidecar, open, settingsOpen, extensionsOpen, onQuery, onNew, onClose } = props;
   const reduced = useReducedMotionPreference();
 
   return (
@@ -221,6 +222,7 @@ export function Sidebar(props: Readonly<SidebarProps>) {
       </nav>
       <div className="sidebar-foot">
         <a href="#/settings" className="sidebar-link" aria-current={settingsOpen ? "page" : undefined}>Settings</a>
+        <a href="#/extensions" className="sidebar-link" aria-current={extensionsOpen ? "page" : undefined}>Extensions</a>
         <output className={`sidecar-status sidecar-${sidecar}`}>
           <span className="status-dot" aria-hidden="true" />
           {SIDECAR_TEXT[sidecar]}

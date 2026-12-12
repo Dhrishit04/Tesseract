@@ -146,6 +146,25 @@ Which files these tools reach depends on **Settings > Permissions** (see [Approv
 
 <img src="assets/readme/divider.svg" alt="" width="100%">
 
+## Greeting and memory
+
+The first time you open Tesseract, a short sheet asks what to call you, has you connect a model, and offers Google. After that, each time the app opens it starts a new chat with a greeting the model writes on the spot. The greeting draws on the time of day, your profile, what Tesseract remembers, your last few chats and, if Google is connected, yesterday's to tomorrow's calendar and a few unread emails. It is one model call with no tools, so greeting you can never change anything. If the model fails, you see a quiet **Try again** instead of a canned hello.
+
+When you tell Tesseract something worth keeping, it remembers it and shows **Remembered: ...** under its answer, with **Undo**. Remembering needs no approval because it only changes Tesseract's own notes. **Settings > Memory** lists what it knows, with search, edit, forget and **Forget everything**. Memories stay in `~/.tesseract/tesseract.db`, and the 20 most recently used go to your model with each chat.
+
+<img src="assets/readme/divider.svg" alt="" width="100%">
+
+## Extensions
+
+**Extensions** in the sidebar adds tools in two ways.
+
+- **MCP servers:** add a local program (stdio) or a remote server (streamable HTTP or SSE), turn servers on and off, and see each one's status and tools. Remote servers that need an account show **Sign in**, which opens the server's sign-in page in your browser. Tokens are kept in the encrypted vault. Tools marked read-only run freely, and every other tool asks first, like the built-in ones. The model sees them as `mcp__<server>__<tool>`.
+- **Plugins:** Claude Code plugins and marketplaces work here. Add a marketplace from a GitHub `owner/repo`, a git URL or a local folder, then install from it. Tesseract uses a plugin's skills (`SKILL.md`, which the model loads when a task fits) and its MCP servers. Commands, agents and hooks are listed as not supported. A plugin that would start programs shows their exact commands and asks before installing.
+
+The configuration uses Claude Code's keys (`mcpServers`, `disabledMcpServers`, `enabledPlugins`, `extraKnownMarketplaces`) in `~/.tesseract/extensions.json`. Plugins are kept under `~/.tesseract/plugins`, and stdio server output goes to `~/.tesseract/logs`. Adding from GitHub or a git URL needs Git installed. Environment variables and headers you give a server are saved as plain text in `extensions.json`, as Claude Code does.
+
+<img src="assets/readme/divider.svg" alt="" width="100%">
+
 ## Approvals
 
 Tesseract reads freely (files, email, calendar, web pages, windows) but asks before it changes anything: writing a file, sending an email, creating or deleting an event, opening an app, clicking or typing. The chat shows a card with what it wants to do and three buttons: **Allow**, **Always allow this** and **Don't allow**. Sending an email and deleting an event are marked **Can't be undone**.
@@ -157,6 +176,7 @@ Tesseract reads freely (files, email, calendar, web pages, windows) but asks bef
 - **Settings > Permissions** sets how far the file, Office and open tools reach: **Entire device**, **Your user folders**, **Desktop, Documents and Downloads** or **Working folder only**. Tools can never use `~/.tesseract`, at any level. Clicking and typing in other apps is not limited by this setting, because those apps can open whatever your account can.
 - The same page lists everything you chose **Always allow this** for, with **Revoke** buttons. The list is stored in `~/.tesseract/permissions.json`.
 - Opening apps, files and links does not need automation turned on, but always asks first (unless always allowed).
+- Tools from MCP servers and plugins follow the same rules.
 - Voice can only read for now: a spoken request that needs a change is refused, and the model asks you to approve it in the chat window. Spoken approvals come with the voice update.
 
 <img src="assets/readme/divider.svg" alt="" width="100%">
@@ -214,6 +234,7 @@ Tesseract/
 │   ├── llm/             Provider clients (ChatGPT, Claude, OpenRouter) and tool-calling loop
 │   ├── auth/            Google and ChatGPT sign-in
 │   ├── automation/      Web, desktop and Office engines
+│   ├── extensions/      MCP client, plugins and marketplaces
 │   ├── skills/          Tools the model can call (auto-discovered)
 │   ├── voice/           Wake word, STT, TTS, pipeline
 │   └── tests/           Unit, integration and E2E tests

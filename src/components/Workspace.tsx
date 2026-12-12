@@ -32,7 +32,7 @@ interface WorkspaceProps {
 }
 
 export function Workspace({ chat, chatId, title, sidecar, onRetrySidecar, onOpenSettings, onOpenSidebar }: Readonly<WorkspaceProps>) {
-  const { messages, loading, loadError, isLoading, busyElsewhere, model, setModel, sendMessage, stop, pendingApproval, answer, reply } = chat;
+  const { messages, loading, loadError, isLoading, busyElsewhere, model, setModel, sendMessage, stop, pendingApproval, answer, reply, greeting, greet } = chat;
   const [draft, setDraft] = useState("");
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const reduced = useReducedMotionPreference();
@@ -79,10 +79,27 @@ export function Workspace({ chat, chatId, title, sidecar, onRetrySidecar, onOpen
         {[60, 85, 40].map((width) => <span key={width} className="skeleton skeleton-line" style={{ width: `${width}%` }} />)}
       </div>
     );
+  } else if (messages.length === 0 && !chatId && greeting.status === "pending") {
+    body = (
+      <div className="empty-state" aria-busy="true">
+        <TesseractMark size={88} className="empty-mark mark-alive" />
+        <p className="thinking">Tesseract is saying hello</p>
+      </div>
+    );
   } else if (messages.length === 0) {
     body = (
       <div className="empty-state">
         <TesseractMark size={88} className="empty-mark mark-alive" />
+        {!chatId && greeting.status === "failed" && (
+          <div className="quiet-retry" role="status">
+            <p>Tesseract couldn't say hello. {greeting.message}</p>
+            {greeting.code === "no_api_key" ? (
+              <button type="button" className="text-button" onClick={onOpenSettings}>Connect an account</button>
+            ) : (
+              <button type="button" className="text-button" onClick={() => void greet()}>Try again</button>
+            )}
+          </div>
+        )}
         <h2>What should Tesseract do?</h2>
         <p>
           Ask in plain language. Tesseract can work with your files, open apps, use a browser,

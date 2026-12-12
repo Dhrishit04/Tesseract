@@ -1,13 +1,16 @@
-// Hash routes: #/chat/<id>, #/chat/new, #/settings/<section>, #/settings/about/<terms|privacy>.
+// Hash routes: #/chat/<id>, #/chat/new, #/settings/<section>, #/settings/about/<terms|privacy>,
+// #/extensions/mcp and #/extensions/plugins/<installed|marketplaces>.
 
-export const SETTINGS_SECTIONS = ["profile", "appearance", "models", "permissions", "google", "voice", "automation", "startup", "about"] as const;
+export const SETTINGS_SECTIONS = ["profile", "appearance", "models", "memory", "permissions", "google", "voice", "automation", "startup", "about"] as const;
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
 export type LegalKind = "terms" | "privacy";
+export type ExtensionsTab = "mcp" | "installed" | "marketplaces";
 
 export type Route =
   | { view: "home" }
   | { view: "chat"; chatId: string | null }
-  | { view: "settings"; section: SettingsSection; legal: LegalKind | null };
+  | { view: "settings"; section: SettingsSection; legal: LegalKind | null }
+  | { view: "extensions"; tab: ExtensionsTab };
 
 function isSection(value: string | undefined): value is SettingsSection {
   return SETTINGS_SECTIONS.includes(value as SettingsSection);
@@ -22,6 +25,10 @@ export function parseRoute(hash: string): Route {
       const section = isSection(second) ? second : "profile";
       const legal = section === "about" && (third === "terms" || third === "privacy") ? third : null;
       return { view: "settings", section, legal };
+    }
+    case "extensions": {
+      if (second === "plugins") return { view: "extensions", tab: third === "marketplaces" ? "marketplaces" : "installed" };
+      return { view: "extensions", tab: "mcp" };
     }
     case "terms":
     case "privacy":

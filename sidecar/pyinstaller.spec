@@ -16,7 +16,7 @@ def target_triple() -> str:
 
 sidecar_root = Path(SPECPATH)
 hiddenimports = []
-for package in ("automation", "auth", "llm", "skills", "voice"):
+for package in ("automation", "auth", "extensions", "llm", "skills", "voice", "mcp"):
     hiddenimports.extend(collect_submodules(package))
 
 analysis = Analysis(

@@ -31,7 +31,15 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_by_chat ON messages(chat_id, created_at);
+CREATE TABLE IF NOT EXISTS memories (
+    id TEXT PRIMARY KEY,
+    text TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    last_used_at REAL NOT NULL
+);
 """
+MEMORY_LIMIT = 500  # characters kept per memory
 
 
 def db_path() -> str:
@@ -157,6 +165,70 @@ class ChatStore:
             )
             self._conn.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (now, chat_id))
         return message
+
+    def recent_chats(self, count: int, exclude: Optional[str] = None) -> list[dict]:
+        """The latest chats with their first question and last answer, for the greeting's sense of what happened."""
+        recent = []
+        for chat in self.list_chats():
+            if chat["id"] == exclude:
+                continue
+            messages = [message for message in self.history(chat["id"]) if message["content"].strip()]
+            if not messages:
+                continue
+            asked = next((m["content"] for m in messages if m["role"] == "user"), "")
+            answered = next((m["content"] for m in reversed(messages) if m["role"] == "assistant"), "")
+            recent.append({"title": chat["title"], "updated_at": chat["updated_at"],
+                           "asked": asked[:300], "answered": answered[:300]})
+            if len(recent) == count:
+                break
+        return recent
+
+    # --- Memories: what Tesseract has learned about the owner ---------------
+
+    def add_memory(self, text: str, source: str = "") -> dict:
+        now = time.time()
+        memory = {"id": uuid.uuid4().hex, "text": " ".join(text.split())[:MEMORY_LIMIT], "source": source,
+                  "created_at": now, "last_used_at": now}
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO memories (id, text, source, created_at, last_used_at) VALUES (?, ?, ?, ?, ?)",
+                tuple(memory.values()),
+            )
+        return memory
+
+    def list_memories(self, query: str = "", limit: Optional[int] = None) -> list[dict]:
+        """Memories, most recently used first; a query keeps those containing every word of it."""
+        sql, params = "SELECT * FROM memories", []
+        words = query.lower().split()
+        if words:
+            sql += " WHERE " + " AND ".join("lower(text) LIKE ?" for _ in words)
+            params = [f"%{word}%" for word in words]
+        sql += " ORDER BY last_used_at DESC, created_at DESC"
+        if limit:
+            sql += f" LIMIT {int(limit)}"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def touch_memories(self, ids: list[str]) -> None:
+        if not ids:
+            return
+        with self._lock, self._conn:
+            self._conn.executemany("UPDATE memories SET last_used_at = ? WHERE id = ?", [(time.time(), i) for i in ids])
+
+    def update_memory(self, memory_id: str, text: str) -> Optional[dict]:
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE memories SET text = ? WHERE id = ?", (" ".join(text.split())[:MEMORY_LIMIT], memory_id))
+            row = self._conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
+        return dict(row) if row else None
+
+    def delete_memory(self, memory_id: str) -> bool:
+        with self._lock, self._conn:
+            return self._conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,)).rowcount > 0
+
+    def clear_memories(self) -> int:
+        with self._lock, self._conn:
+            return self._conn.execute("DELETE FROM memories").rowcount
 
     def history(self, chat_id: str) -> list[dict]:
         chat = self.get_chat(chat_id)

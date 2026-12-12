@@ -16,10 +16,14 @@ from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from chat_store import derive_title, get_chat_store
+from extensions import plugins
+from extensions.config import load_extensions, save_extensions, valid_name, validate_server
+from extensions.mcp import get_mcp_manager
 from auth.chatgpt import CALLBACK_PATH, get_chatgpt_account
 from automation.orchestrator import get_automation_orchestrator
 from llm.approval_reply import classify_reply
-from llm.chat_loop import stream_chat
+from llm.chat_loop import ChatLoopError, complete_chat, stream_chat
+from llm.greeting import PERSONALITY, gather_context, greeting_messages
 from llm.openrouter import DEFAULT_MODEL, OpenRouterClient
 from llm.providers import (
     KEY_PROVIDERS, PROVIDER_NAMES, connected_providers, get_provider_client, model_ref, parse_model,
@@ -55,6 +59,7 @@ GOOGLE_NOT_INSTALLED = 'Google support is not installed. Run: pip install -e ".[
 # shortcut: only the latest messages of a saved chat go to the model, so long chats stay under its
 # context limit; upgrade to summarising older turns if answers start missing earlier context.
 HISTORY_LIMIT = 40
+PROMPT_MEMORIES = 20  # the most recently used memories ride along with every chat; the rest are a search away
 
 # Vite dev server plus the origins Tauri v2 serves the packaged app from.
 ALLOWED_ORIGINS = [
@@ -201,7 +206,9 @@ async def lifespan(_app: FastAPI):
         background.append(asyncio.create_task(asyncio.to_thread(oauth.load_credentials)))
     await _init_voice(settings)
     _sync_voice_soon()
+    await _sync_mcp()
     yield
+    await get_mcp_manager().shutdown()
     orchestrator = get_automation_orchestrator()
     if orchestrator.web_active:
         await orchestrator.stop_web()
@@ -257,7 +264,7 @@ def _sse(event: dict | str) -> str:
 def _system_message() -> list[dict]:
     """A system message with the current local time and who the model is talking to (Settings > Profile)."""
     # The model has no clock; without this, "tomorrow at 3pm" lands on a guessed day and time zone.
-    facts = [f"The current local date and time is {datetime.now().astimezone().isoformat(timespec='minutes')}."]
+    facts = [PERSONALITY, f"The current local date and time is {datetime.now().astimezone().isoformat(timespec='minutes')}."]
     profile = load_settings().get("profile") or {}
     if profile.get("name"):
         facts.append(f"The person you are talking to is called {profile['name']}.")
@@ -265,6 +272,13 @@ def _system_message() -> list[dict]:
         facts.append(f"They like to be addressed as \"{profile['address_as']}\".")
     if profile.get("about"):
         facts.append(f"What they have told you about themselves: {profile['about']}")
+    memories = get_chat_store().list_memories(limit=PROMPT_MEMORIES)
+    if memories:
+        facts.append("What you remember about them: " + "; ".join(memory["text"] for memory in memories) + ".")
+    skills = plugins.plugin_skills()
+    if skills:
+        menu = "; ".join(f"{skill['name']}: {skill['description'] or 'no description'}" for skill in skills)
+        facts.append(f"Plugin skills you can load with skills_load when a task matches one: {menu}.")
     # Without real paths the model guesses them from the owner's name, and misses folders on other drives.
     folders = "; ".join(f"{name}: {path}" for name, path in known_folders().items())
     facts.append(f"Their home folder is {Path.home()} ({folders}). Relative paths start from {Path.cwd()}. "
@@ -295,6 +309,8 @@ class _TurnRecorder:
         if not tool:
             return
         record = {"name": tool.get("name"), "status": tool.get("status"), "error": tool.get("error")}
+        if tool.get("remembered"):
+            record["remembered"] = tool["remembered"]
         for existing in self.tools:
             if record["status"] != "running" and existing["name"] == record["name"] and existing["status"] == "running":
                 existing.update(record)
@@ -563,6 +579,322 @@ def delete_chat(chat_id: str):
     """Delete a chat and its messages."""
     if not get_chat_store().delete_chat(chat_id):
         raise HTTPException(status_code=404, detail="Chat not found")
+    return {"success": True}
+
+
+# --- Greeting --------------------------------------------------------------
+
+def _google_connected() -> bool:
+    oauth = get_oauth_manager()
+    try:
+        return bool(oauth and oauth.get_status().connected)
+    except Exception:
+        logger.exception("Could not read the Google status for the greeting")
+        return False
+
+
+@app.post("/greeting")
+async def greeting():
+    """Start a new chat with a greeting the model writes from what Tesseract may read.
+
+    Events: {"chat"} with the new chat, then {"content"}, or {"error", "message"}; then [DONE].
+    """
+    settings = load_settings()
+    model = settings.get("default_model") or DEFAULT_MODEL
+    client, model_id = client_for(model)
+
+    async def generate() -> AsyncGenerator[str, None]:
+        if client is None:
+            yield _sse({"error": True, "code": "no_api_key", "message": _no_connection_message(model)})
+            yield _sse("[DONE]")
+            return
+        store = get_chat_store()
+        context = await gather_context(get_skill_registry(), store, settings, await asyncio.to_thread(_google_connected))
+        chat = store.create_chat(model)
+        yield _sse({"chat": chat})
+        parts: list[str] = []
+        try:
+            async for chunk in client.chat_stream(greeting_messages(context), model=model_id):
+                if chunk.get("error"):
+                    yield _sse({"error": True, "message": chunk.get("message", "The model could not write a greeting.")})
+                    break
+                if chunk.get("content"):
+                    parts.append(chunk["content"])
+                    yield _sse({"content": chunk["content"]})
+        except Exception as exc:
+            logger.exception("Greeting failed")
+            yield _sse({"error": True, "message": f"Greeting failed: {exc}"})
+        finally:
+            text = "".join(parts).strip()
+            if not text:
+                store.delete_chat(chat["id"])  # never leave an empty greeting chat behind
+            elif store.get_chat(chat["id"]) is not None:
+                store.add_message(chat["id"], "assistant", text)
+                store.update_chat(chat["id"], title=derive_title(text))
+        yield _sse("[DONE]")
+
+    return StreamingResponse(generate(), media_type="text/event-stream")
+
+
+# --- Memory ----------------------------------------------------------------
+
+MEMORY_NOT_FOUND = {404: {"description": "Memory not found"}}
+
+
+class MemoryBody(BaseModel):
+    text: str = Field(min_length=1, max_length=500)
+
+
+@app.get("/memories")
+def list_memories(q: str = ""):
+    """What Tesseract remembers, most recently used first."""
+    return {"memories": get_chat_store().list_memories(q)}
+
+
+@app.post("/memories")
+def add_memory(body: MemoryBody):
+    return get_chat_store().add_memory(body.text, source="settings")
+
+
+@app.patch("/memories/{memory_id}", responses=MEMORY_NOT_FOUND)
+def edit_memory(memory_id: str, body: MemoryBody):
+    memory = get_chat_store().update_memory(memory_id, body.text)
+    if memory is None:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return memory
+
+
+@app.delete("/memories/{memory_id}", responses=MEMORY_NOT_FOUND)
+def forget_memory(memory_id: str):
+    """Forget one memory, also the undo of a "Remembered" row."""
+    if not get_chat_store().delete_memory(memory_id):
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return {"success": True}
+
+
+@app.delete("/memories")
+def forget_everything():
+    """Settings → Memory → Forget everything."""
+    return {"forgotten": get_chat_store().clear_memories()}
+
+
+# --- Extensions: MCP servers and plugins -------------------------------------
+
+def _wanted_servers() -> tuple[dict, set]:
+    config = load_extensions()
+    wanted = {name: (server, "user") for name, server in config["mcpServers"].items() if isinstance(server, dict)}
+    for name, entry in plugins.plugin_servers().items():
+        wanted.setdefault(name, entry)
+    return wanted, set(config["disabledMcpServers"])
+
+
+async def _sync_mcp() -> None:
+    """Connect, restart or drop MCP servers to match extensions.json and the enabled plugins."""
+    try:
+        wanted, disabled = await asyncio.to_thread(_wanted_servers)
+        await get_mcp_manager().sync(wanted, disabled)
+    except Exception:
+        logger.exception("Could not apply the MCP server configuration")
+
+
+def _server_or_404(name: str):
+    state = get_mcp_manager().get(name)
+    if state is None:
+        raise HTTPException(status_code=404, detail="There is no MCP server with that name.")
+    return state
+
+
+class McpServerBody(BaseModel):
+    name: str
+    config: dict
+
+
+def _check_server(body: McpServerBody) -> dict:
+    if not valid_name(body.name):
+        raise HTTPException(status_code=422, detail="Use letters, digits, - and _ for the name (up to 40).")
+    config = {key: value for key, value in body.config.items() if value not in (None, "", [], {})}
+    problem = validate_server(config)
+    if problem:
+        raise HTTPException(status_code=422, detail=problem)
+    return config
+
+
+@app.get("/mcp/servers")
+def list_mcp_servers():
+    """Every configured MCP server (yours and your plugins'), with status and tools."""
+    return {"servers": get_mcp_manager().snapshot()}
+
+
+@app.post("/mcp/servers")
+async def add_mcp_server(body: McpServerBody):
+    config = _check_server(body)
+    extensions = load_extensions()
+    if body.name in extensions["mcpServers"] or get_mcp_manager().get(body.name):
+        raise HTTPException(status_code=409, detail=f"A server called {body.name} already exists.")
+    extensions["mcpServers"][body.name] = config
+    save_extensions(extensions)
+    await _sync_mcp()
+    return get_mcp_manager().get(body.name).public()
+
+
+@app.put("/mcp/servers/{name}")
+async def edit_mcp_server(name: str, body: McpServerBody):
+    """Change one of your servers; a new name in the body renames it."""
+    config = _check_server(body)
+    extensions = load_extensions()
+    if name not in extensions["mcpServers"]:
+        raise HTTPException(status_code=404, detail="Only servers you added can be edited; plugin servers come from their plugin.")
+    if body.name != name and (body.name in extensions["mcpServers"] or get_mcp_manager().get(body.name)):
+        raise HTTPException(status_code=409, detail=f"A server called {body.name} already exists.")
+    del extensions["mcpServers"][name]
+    extensions["mcpServers"][body.name] = config
+    if name in extensions["disabledMcpServers"] and body.name != name:
+        extensions["disabledMcpServers"] = [n for n in extensions["disabledMcpServers"] if n != name] + [body.name]
+    save_extensions(extensions)
+    await _sync_mcp()
+    return get_mcp_manager().get(body.name).public()
+
+
+@app.delete("/mcp/servers/{name}")
+async def remove_mcp_server(name: str):
+    extensions = load_extensions()
+    if name not in extensions["mcpServers"]:
+        raise HTTPException(status_code=404, detail="Only servers you added can be removed; turn off or remove the plugin instead.")
+    del extensions["mcpServers"][name]
+    extensions["disabledMcpServers"] = [n for n in extensions["disabledMcpServers"] if n != name]
+    save_extensions(extensions)
+    await asyncio.to_thread(get_mcp_manager().sign_out, name)
+    await _sync_mcp()
+    return {"success": True}
+
+
+class EnabledBody(BaseModel):
+    enabled: bool
+
+
+@app.post("/mcp/servers/{name}/enabled")
+async def enable_mcp_server(name: str, body: EnabledBody):
+    _server_or_404(name)
+    extensions = load_extensions()
+    disabled = [n for n in extensions["disabledMcpServers"] if n != name]
+    extensions["disabledMcpServers"] = disabled if body.enabled else [*disabled, name]
+    save_extensions(extensions)
+    await _sync_mcp()
+    return get_mcp_manager().get(name).public()
+
+
+@app.post("/mcp/servers/{name}/reconnect")
+async def reconnect_mcp_server(name: str):
+    state = _server_or_404(name)
+    if state.status == "disabled":
+        raise HTTPException(status_code=409, detail="Turn the server on first.")
+    await get_mcp_manager().reconnect(name)
+    return state.public()
+
+
+@app.post("/mcp/servers/{name}/sign-in")
+async def sign_in_mcp_server(name: str, request: Request):
+    """Start the browser sign-in of a remote server; returns the URL to open, or none when already signed in."""
+    state = _server_or_404(name)
+    if "url" not in state.config:
+        raise HTTPException(status_code=409, detail="Only remote servers sign in.")
+    manager = get_mcp_manager()
+    manager.redirect_uri = f"http://127.0.0.1:{request.url.port}/mcp/oauth/callback"
+    try:
+        url = await manager.start_sign_in(name)
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=f"Sign-in could not start: {error}")
+    return {"auth_url": url or None, "status": state.status}
+
+
+@app.get("/mcp/oauth/callback", response_class=HTMLResponse)
+def mcp_oauth_callback(request: Request):
+    """The browser comes back here after signing in to a remote MCP server."""
+    params = dict(request.query_params)
+    if params.get("error"):
+        return _oauth_result_page("Sign-in was cancelled", f"The server returned: {params['error']}. You can close this tab.")
+    if not get_mcp_manager().finish_sign_in(params):
+        return _oauth_result_page("Sign-in failed", "This sign-in has expired. Start again from Extensions.", 400)
+    return _oauth_result_page("Signed in", "Tesseract is connecting to the server. You can close this tab.")
+
+
+def _plugin_call(action, *args):
+    try:
+        return action(*args)
+    except plugins.PluginError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
+
+@app.get("/plugins")
+def list_plugins():
+    return {"installed": plugins.installed()}
+
+
+@app.get("/marketplaces")
+def list_marketplaces():
+    return {"marketplaces": plugins.list_marketplaces()}
+
+
+class MarketplaceBody(BaseModel):
+    source: str = Field(min_length=1)
+
+
+@app.post("/marketplaces")
+async def add_marketplace(body: MarketplaceBody):
+    """Add a marketplace from a GitHub owner/repo, a git URL or a local folder."""
+    return await asyncio.to_thread(_plugin_call, plugins.add_marketplace, body.source)
+
+
+@app.post("/marketplaces/{name}/refresh")
+async def refresh_marketplace(name: str):
+    return await asyncio.to_thread(_plugin_call, plugins.refresh_marketplace, name)
+
+
+@app.delete("/marketplaces/{name}")
+async def remove_marketplace(name: str):
+    await asyncio.to_thread(_plugin_call, plugins.remove_marketplace, name)
+    await _sync_mcp()
+    return {"success": True}
+
+
+class InstallBody(BaseModel):
+    id: str
+    confirmed: bool = False
+
+
+@app.post("/plugins/install")
+async def install_plugin(body: InstallBody):
+    """Install a plugin. One that runs programs comes back for confirmation first, listing their commands."""
+    result = await asyncio.to_thread(_plugin_call, plugins.install, body.id, body.confirmed)
+    if result["installed"]:
+        await _sync_mcp()
+    return result
+
+
+class UpdateBody(BaseModel):
+    confirmed: bool = False
+
+
+@app.post("/plugins/{plugin_id}/update")
+async def update_plugin(plugin_id: str, body: Optional[UpdateBody] = None):
+    """Update a plugin; one whose new version runs a program not allowed before comes back for confirmation."""
+    result = await asyncio.to_thread(_plugin_call, plugins.update, plugin_id, bool(body and body.confirmed))
+    if result["installed"]:
+        await _sync_mcp()
+    return result
+
+
+@app.post("/plugins/{plugin_id}/enabled")
+async def enable_plugin(plugin_id: str, body: EnabledBody):
+    await asyncio.to_thread(_plugin_call, plugins.set_enabled, plugin_id, body.enabled)
+    await _sync_mcp()
+    return {"success": True}
+
+
+@app.delete("/plugins/{plugin_id}")
+async def uninstall_plugin(plugin_id: str):
+    await asyncio.to_thread(_plugin_call, plugins.uninstall, plugin_id)
+    await _sync_mcp()
     return {"success": True}
 
 

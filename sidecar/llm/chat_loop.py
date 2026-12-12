@@ -137,6 +137,8 @@ async def _execute_tool_call(registry, call: dict) -> tuple[dict, dict]:
     image = result.data.get("image_base64") if isinstance(result.data, dict) else None
     if image:
         event["preview"] = f"data:image/png;base64,{image}"
+    if result.success and isinstance(result.data, dict) and result.data.get("remembered"):
+        event["remembered"] = result.data["remembered"]  # shown as "Remembered: …" with an undo
     return message, event
 
 
