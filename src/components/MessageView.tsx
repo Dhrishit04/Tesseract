@@ -1,8 +1,9 @@
-import { memo, MouseEvent } from "react";
+import { memo, MouseEvent, useState } from "react";
 import Markdown, { Components } from "react-markdown";
 import { Message, ToolActivity } from "../hooks/useChat";
 import { toolLabel } from "../lib/capabilities";
-import { openExternal } from "../lib/sidecar";
+import { SidecarError, errorMessage, openExternal } from "../lib/sidecar";
+import { forgetMemory } from "../services/memory";
 import type { ApprovalDecision } from "../services/api";
 import { ApprovalCard } from "./ApprovalCard";
 
@@ -28,7 +29,41 @@ const STATUS_TEXT: Record<ToolActivity["status"], string> = {
   declined: "Not allowed",
 };
 
+function RememberedRow({ memory }: Readonly<{ memory: { id: string; text: string } }>) {
+  const [state, setState] = useState<"kept" | "undoing" | "forgotten">("kept");
+  const [error, setError] = useState("");
+  const undo = async () => {
+    setState("undoing");
+    setError("");
+    try {
+      await forgetMemory(memory.id);
+      setState("forgotten");
+    } catch (caught) {
+      if (caught instanceof SidecarError && caught.status === 404) {
+        setState("forgotten"); // already forgotten, e.g. from Settings
+        return;
+      }
+      setState("kept");
+      setError(`Not undone. ${errorMessage(caught)}`);
+    }
+  };
+  return (
+    <li className="tool-row tool-remembered">
+      <span className="tool-label">{state === "forgotten" ? <s>Remembered: {memory.text}</s> : `Remembered: ${memory.text}`}</span>
+      {state === "forgotten" ? (
+        <span className="tool-status">Forgotten</span>
+      ) : (
+        <button type="button" className="text-button" aria-label={`Undo remembering ${memory.text}`} disabled={state === "undoing"} onClick={() => void undo()}>
+          Undo
+        </button>
+      )}
+      {error && <p className="tool-error" role="alert">{error}</p>}
+    </li>
+  );
+}
+
 function ToolRow({ tool }: Readonly<{ tool: ToolActivity }>) {
+  if (tool.remembered) return <RememberedRow memory={tool.remembered} />;
   return (
     <li className={`tool-row tool-${tool.status}`} title={tool.name}>
       <span className="tool-label">{toolLabel(tool.name)}</span>

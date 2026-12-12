@@ -606,3 +606,60 @@ kbd {
 .account-card h3 { font-family: var(--font-display); font-size: var(--t-l); font-weight: 650; letter-spacing: -0.01em; }
 .model-picker:not(.field) { display: flex; align-items: center; gap: var(--s-3); }
 .model-picker.field select { max-width: none; width: 100%; }
+
+/* --- Friend layer: onboarding, memories, greeting retry --- */
+.onboarding {
+  width: min(560px, calc(100vw - 2 * var(--s-4))); max-height: calc(100vh - 2 * var(--s-4)); overflow: auto;
+  border: 1px solid var(--line); border-radius: 20px; padding: var(--s-5); color: var(--ink);
+  background: var(--surface-strong); box-shadow: var(--shadow-float);
+}
+.onboarding::backdrop { background: rgba(10, 10, 20, 0.35); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
+.onboarding h2 { margin: 0 0 var(--s-3); }
+.onboarding-step { font-size: var(--t-s); color: var(--ink-3); margin: 0 0 var(--s-2); }
+.onboarding-actions { display: flex; justify-content: flex-end; gap: var(--s-2); margin-top: var(--s-4); }
+.memory-row { grid-template-columns: minmax(0, 1fr) auto; }
+.memory-actions { display: flex; gap: var(--s-2); }
+.memory-edit { grid-column: 1 / -1; display: flex; gap: var(--s-2); align-items: center; }
+.memory-edit input { flex: 1; min-width: 0; }
+.tool-remembered .tool-label { color: var(--ink-2); font-style: italic; }
+.quiet-retry { display: flex; gap: var(--s-2); align-items: baseline; justify-content: center; flex-wrap: wrap; color: var(--ink-3); font-size: var(--t-s); }
+
+/* --- Extensions: MCP servers and plugins --- */
+.extensions-heading { font-size: var(--t-l); margin-bottom: var(--s-2); }
+.extension-tab { display: grid; gap: var(--s-4); margin-top: var(--s-4); }
+.extension-toolbar { display: flex; gap: var(--s-2); align-items: center; }
+.extension-toolbar input { flex: 1; min-width: 0; }
+.extension-list { list-style: none; padding: 0; display: grid; gap: var(--s-3); }
+.extension-card {
+  display: grid; gap: var(--s-2); padding: var(--s-4); border-radius: var(--r-card);
+  background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow-card);
+}
+.extension-card h3 { font-size: var(--t-m); font-weight: 650; }
+.extension-head { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--s-3); }
+.extension-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); }
+.extension-error { color: var(--danger); overflow-wrap: anywhere; }
+.extension-tools summary { cursor: pointer; font-size: var(--t-s); color: var(--ink-2); }
+.extension-tools ul { list-style: none; padding: var(--s-2) 0 0; display: grid; gap: var(--s-2); }
+.extension-form { display: grid; gap: var(--s-3); padding: var(--s-4); border-radius: var(--r-card); background: var(--surface-strong); border: 1px solid var(--line-strong); }
+.extension-form textarea { font-family: var(--font-mono, ui-monospace, monospace); }
+.form-actions { display: flex; justify-content: flex-end; gap: var(--s-2); }
+.transport-cards { border: 0; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s-2); }
+.transport-card { position: relative; display: grid; gap: 4px; padding: var(--s-3); border-radius: var(--r-card); border: 1px solid var(--line); background: var(--surface); cursor: pointer; }
+.transport-card:has(input:checked) { border-color: var(--glow); background: var(--accent-soft); }
+.transport-card:has(input:focus-visible) { outline: 2px solid var(--glow); outline-offset: 2px; }
+.transport-card input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+.transport-label { font-weight: 600; }
+.status-badge { flex: none; font-size: var(--t-xs); font-weight: 600; padding: 2px 10px; border-radius: var(--r-pill); background: var(--surface-hover); color: var(--ink-2); }
+.status-connected { background: var(--accent-soft); color: var(--accent-ink, var(--ink)); }
+.status-failed { background: var(--danger-soft); color: var(--danger); }
+.status-needs_auth { background: var(--surface-strong); color: var(--ink); border: 1px solid var(--line-strong); }
+.inline-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: var(--t-s); }
+.subtabs { display: flex; gap: var(--s-2); }
+.subtabs a { padding: 6px 14px; border-radius: var(--r-pill); text-decoration: none; color: var(--ink-2); border: 1px solid var(--line); }
+.subtabs a[aria-current="page"] { background: var(--surface-strong); color: var(--ink); font-weight: 600; box-shadow: var(--shadow-card); }
+.marketplace-plugins { list-style: none; padding: 0; display: grid; gap: var(--s-2); border-top: 1px solid var(--line); padding-top: var(--s-2); }
+.marketplace-plugin { display: grid; gap: var(--s-2); padding: var(--s-2) 0; }
+.install-confirm { display: grid; gap: var(--s-2); padding: var(--s-3); border-radius: var(--r-input); background: var(--surface-strong); border: 1px solid var(--line-strong); }
+.install-confirm ul { margin: 0; padding-left: var(--s-4); }
+.install-confirm code, .extension-tools code { overflow-wrap: anywhere; }
+@media (max-width: 760px) { .transport-cards { grid-template-columns: minmax(0, 1fr); } }

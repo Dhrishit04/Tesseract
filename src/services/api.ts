@@ -31,6 +31,8 @@ export interface ToolEvent {
   status: ToolStatus;
   error?: string | null;
   preview?: string;
+  /** Set when the tool saved a memory; the row offers to undo it. */
+  remembered?: { id: string; text: string };
 }
 
 /** A change Tesseract wants to make, waiting for the owner's answer. */
@@ -53,8 +55,9 @@ export interface ApprovalResolution {
   reply?: string;
 }
 
-/** One event from /chat/stream. */
+/** One event from /chat/stream (and /greeting, which starts with the new chat). */
 export type ChatEvent =
+  | { kind: "chat"; chat: { id: string; title: string; model: string } }
   | { kind: "content"; text: string }
   | { kind: "tool"; tool: ToolEvent }
   | { kind: "approval"; approval: ApprovalRequest }
@@ -85,6 +88,7 @@ export function parseEvent(payload: string): ChatEvent | null {
   if (parsed.error) {
     return { kind: "error", message: String(parsed.message ?? "Unknown error"), code: parsed.code as string | undefined };
   }
+  if (parsed.chat) return { kind: "chat", chat: parsed.chat as { id: string; title: string; model: string } };
   if (typeof parsed.content === "string") return { kind: "content", text: parsed.content };
   if (parsed.tool) return { kind: "tool", tool: parsed.tool as ToolEvent };
   if (parsed.approval) return { kind: "approval", approval: parsed.approval as ApprovalRequest };
@@ -130,17 +134,26 @@ async function readEvents(reader: ReadableStreamDefaultReader<Uint8Array>, onEve
 }
 
 /** Stream a chat turn, calling onEvent for each server-sent event until [DONE]. */
-export async function streamChat(
+export function streamChat(
   request: { message: string; model: string; chat_id: string },
   onEvent: (event: ChatEvent) => void,
   signal: AbortSignal,
 ): Promise<void> {
+  return streamEvents("/chat/stream", request, onEvent, signal);
+}
+
+/** Start a new chat with Tesseract's greeting; the first event names the chat. */
+export function streamGreeting(onEvent: (event: ChatEvent) => void, signal: AbortSignal): Promise<void> {
+  return streamEvents("/greeting", {}, onEvent, signal);
+}
+
+async function streamEvents(path: string, body: unknown, onEvent: (event: ChatEvent) => void, signal: AbortSignal): Promise<void> {
   let response: Response;
   try {
-    response = await fetch(`${SIDECAR_URL}/chat/stream`, {
+    response = await fetch(`${SIDECAR_URL}${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(request),
+      body: JSON.stringify(body),
       signal,
     });
   } catch (error) {

@@ -14,6 +14,12 @@ describe("parseRoute", () => {
     expect(parseRoute("#/settings/about/privacy")).toEqual({ view: "settings", section: "about", legal: "privacy" });
   });
 
+  it("reads extensions tabs", () => {
+    expect(parseRoute("#/extensions")).toEqual({ view: "extensions", tab: "mcp" });
+    expect(parseRoute("#/extensions/plugins")).toEqual({ view: "extensions", tab: "installed" });
+    expect(parseRoute("#/extensions/plugins/marketplaces")).toEqual({ view: "extensions", tab: "marketplaces" });
+  });
+
   it("maps legacy and unknown routes", () => {
     expect(parseRoute("")).toEqual({ view: "home" });
     expect(parseRoute("#/workspace")).toEqual({ view: "home" });

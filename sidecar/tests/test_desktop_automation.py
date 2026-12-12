@@ -24,6 +24,11 @@ from skills.desktop_automation import (
     DesktopAutomationWaitForSkill,
 )
 
+if desktop.pyautogui is None:
+    desktop.pyautogui = SimpleNamespace(
+        KEYBOARD_KEYS=set("abcdefghijklmnopqrstuvwxyz") | {"ctrl", "shift", "alt", "esc", "pgdn", "enter"}
+    )
+
 
 def engine_on_window(handle=7) -> DesktopAutomation:
     engine = DesktopAutomation()

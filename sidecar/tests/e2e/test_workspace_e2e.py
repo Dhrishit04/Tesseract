@@ -11,8 +11,10 @@ import functools
 import http.server
 import json
 import os
+import re
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -27,6 +29,7 @@ from tests.secret_doubles import MemoryKeyring
 REPO = Path(__file__).resolve().parents[3]
 UI_PORT, SIDECAR_PORT, MOCK_PORT = 1420, 18765, 18799
 UI = f"http://127.0.0.1:{UI_PORT}"
+ECHO_SERVER = Path(__file__).resolve().parents[1] / "mcp_echo_server.py"
 
 
 def _serve_uvicorn(app, port: int) -> uvicorn.Server:
@@ -543,6 +546,153 @@ class WorkspaceEndToEndTests(unittest.TestCase):
         saved = json.loads(Path(self.home.name, ".tesseract", "settings.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["profile"]["name"], "Dhrishit")
         self.assertEqual(saved["profile"]["address_as"], "boss")
+
+    # --- Friend layer: onboarding, greeting, memory -------------------------------
+
+    def test_aa_first_launch_onboards_then_greets(self):
+        # Runs first (sorted by name), while the profile is still empty.
+        page = self.page
+        page.goto(f"{UI}/")
+        dialog = page.get_by_role("dialog", name="Hi. What should I call you?")
+        dialog.wait_for()
+        dialog.get_by_label("Your name").fill("Dhrishit")
+        dialog.get_by_role("button", name="Continue", exact=True).click()
+        page.get_by_role("dialog", name="Connect a model").get_by_text("ending in -e2e").wait_for()
+        page.get_by_role("button", name="Continue", exact=True).click()
+        page.get_by_role("button", name="Done").click()
+
+        greeting = page.locator(".message-assistant", has_text="Nice to see you again.")
+        greeting.wait_for()
+        self.assertIn("Dhrishit!", greeting.inner_text())
+        page.wait_for_url("**/#/chat/*")
+        self.sidebar(page).get_by_role("link", name=re.compile(r"^Good \w+, Dhrishit")).wait_for()
+
+        # A reload in the same run doesn't greet again; a new launch greets without onboarding.
+        page.reload()
+        greeting.wait_for()
+        self.assertEqual(page.get_by_role("dialog").count(), 0)
+        relaunch = self.browser.new_page()
+        try:
+            relaunch.goto(f"{UI}/")
+            relaunch.locator(".message-assistant", has_text="Nice to see you again.").wait_for()
+            self.assertEqual(relaunch.get_by_role("dialog").count(), 0)
+        finally:
+            relaunch.close()
+
+    def test_remembering_shows_a_row_with_undo_and_lists_in_settings(self):
+        page = self.page
+        page.goto(f"{UI}/#/chat/new")
+        page.get_by_label("Message Tesseract").fill("Remember that my sister is called Priya")
+        page.keyboard.press("Enter")
+        page.get_by_text("Got it, I'll remember that.").wait_for()
+        page.get_by_text("Remembered: my sister is called Priya").wait_for()
+        page.get_by_role("button", name="Undo remembering my sister is called Priya").click()
+        page.get_by_text("Forgotten").wait_for()
+
+        page.get_by_label("Message Tesseract").fill("Remember that I start at Acme on Monday")
+        page.keyboard.press("Enter")
+        page.get_by_text("Remembered: I start at Acme on Monday").wait_for()
+
+        page.goto(f"{UI}/#/settings/memory")
+        memories = page.get_by_role("list", name="Memories")
+        memories.get_by_text("I start at Acme on Monday").wait_for()
+        self.assertEqual(memories.get_by_text("Priya").count(), 0)
+        page.get_by_role("button", name="Edit I start at Acme on Monday").click()
+        page.get_by_label("Edit memory").fill("Starts at Acme on Tuesday")
+        page.get_by_role("button", name="Save", exact=True).click()
+        memories.get_by_text("Starts at Acme on Tuesday").wait_for()
+        page.get_by_role("button", name="Forget everything").click()
+        page.get_by_role("button", name="Forget all memories").click()
+        page.get_by_text("Nothing yet.", exact=False).wait_for()
+
+    # --- Extensions: MCP servers and plugins -----------------------------------------
+
+    def wait_for_server(self, page, name: str):
+        card = page.get_by_role("list", name="MCP servers").get_by_role("listitem", name=name, exact=True)
+        card.get_by_text("Connected", exact=True).wait_for(timeout=30000)
+        return card
+
+    def test_mcp_server_added_in_extensions_is_used_in_chat(self):
+        page = self.page
+        page.goto(f"{UI}/#/chat/new")
+        page.get_by_role("link", name="Extensions").click()
+        page.get_by_role("heading", name="MCP servers").wait_for()
+        page.get_by_role("button", name="Add server").click()
+        form = page.get_by_role("form", name="Add an MCP server")
+        form.get_by_label("Name").fill("e2e")
+        form.get_by_label("Command", exact=True).fill(sys.executable)
+        form.get_by_label("Arguments").fill(str(ECHO_SERVER))
+        form.get_by_role("button", name="Add server").click()
+
+        card = self.wait_for_server(page, "e2e")
+        card.get_by_text("2 tools (1 read only, 1 ask first)").click()
+        card.get_by_text("asks first").wait_for()
+
+        page.goto(f"{UI}/#/chat/new")
+        page.get_by_label("Message Tesseract").fill("Please echo via MCP")
+        page.keyboard.press("Enter")
+        page.get_by_text("The server said: echo: from e2e").wait_for()
+        page.get_by_role("list", name="What Tesseract did").get_by_text("Using echo (e2e)").wait_for()
+
+        page.get_by_label("Message Tesseract").fill("Now shout via MCP")
+        page.keyboard.press("Enter")
+        approval = page.get_by_role("region", name="Approval needed: Use shout from e2e")
+        approval.get_by_role("button", name="Allow", exact=True).click()
+        page.get_by_text("Shouted: QUIET PLEASE").wait_for()
+
+        page.goto(f"{UI}/#/extensions/mcp")
+        card = self.wait_for_server(page, "e2e")
+        card.get_by_role("button", name="Remove").click()
+        page.get_by_role("button", name="Remove server").click()
+        page.get_by_text("No MCP servers yet.", exact=False).wait_for()
+
+    def test_plugin_from_a_marketplace_brings_skills_and_servers(self):
+        from playwright.sync_api import expect
+
+        from tests.test_extensions import make_marketplace
+
+        source = tempfile.TemporaryDirectory()
+        self.addCleanup(source.cleanup)
+        make_marketplace(Path(source.name))
+        page = self.page
+        page.goto(f"{UI}/#/extensions/plugins/marketplaces")
+        page.get_by_label("Marketplace source").fill(source.name)
+        page.get_by_role("button", name="Add marketplace").click()
+        page.get_by_role("list", name="Plugins in team-tools").get_by_text("Note helpers").wait_for()
+
+        page.get_by_role("button", name="Install notes").click()
+        confirm = page.get_by_role("group", name="Confirm notes")
+        confirm.get_by_text("server.py").wait_for()
+        confirm.get_by_role("button", name="Install and allow").click()
+        page.locator(".status-badge", has_text="Installed").wait_for()
+
+        page.get_by_role("link", name="Installed", exact=True).click()
+        plugin = page.get_by_role("listitem", name="notes@team-tools")
+        plugin.get_by_text("Not supported in Tesseract: Commands").wait_for()
+        plugin.get_by_text("Skills: tidy").wait_for()
+
+        page.goto(f"{UI}/#/extensions/mcp")
+        card = self.wait_for_server(page, "notes_echo")
+        card.get_by_text("From plugin notes@team-tools").wait_for()
+        self.assertEqual(card.get_by_role("button", name="Remove").count(), 0)
+
+        page.goto(f"{UI}/#/chat/new")
+        page.get_by_label("Message Tesseract").fill("Use the tidy skill on my notes")
+        page.keyboard.press("Enter")
+        page.get_by_text("Loaded the skill. Use headings.").wait_for()
+
+        page.goto(f"{UI}/#/extensions/plugins/installed")
+        toggle = page.get_by_role("checkbox", name="Use notes")
+        toggle.uncheck()
+        expect(toggle).to_be_enabled()  # the change has been saved
+        expect(toggle).not_to_be_checked()
+        page.goto(f"{UI}/#/extensions/mcp")
+        page.get_by_text("No MCP servers yet.", exact=False).wait_for()
+        page.goto(f"{UI}/#/extensions/plugins/marketplaces")
+        page.get_by_role("button", name="Remove").click()
+        page.get_by_role("button", name="Remove marketplace").click()
+        page.get_by_text("No marketplaces yet.", exact=False).wait_for()
+
 
 if __name__ == "__main__":
     unittest.main()

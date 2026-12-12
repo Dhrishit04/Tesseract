@@ -16,6 +16,7 @@ READ = {
     "desktop_automation.screenshot", "desktop_automation.find_elements", "desktop_automation.close",
     "office.read_document", "office.read_excel", "app_launcher.list_windows", "app_launcher.list_apps",
     "desktop_automation.wait_for", "office.live_read_range", "office.live_read",
+    "memory.search", "skills.load",
 }
 IRREVERSIBLE = {"gmail.send_email", "calendar.delete_event"}
 AUTOMATION_PREFIXES = ("web_automation__", "desktop_automation__", "office__")

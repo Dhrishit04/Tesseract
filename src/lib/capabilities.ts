@@ -75,8 +75,13 @@ const TOOL_LABELS: Record<string, string> = {
   "office.live_save": "Saving a document",
   "office.live_read": "Reading an open document",
   "office.live_edit": "Editing an open document",
+  "memory.search": "Recalling what you told me",
+  "memory.remember": "Remembering",
+  "skills.load": "Reading a plugin skill",
 };
 
 export function toolLabel(name: string): string {
+  const mcp = /^mcp__(.+?)__(.+)$/.exec(name);
+  if (mcp) return `Using ${mcp[2]} (${mcp[1]})`;
   return TOOL_LABELS[name] ?? name;
 }

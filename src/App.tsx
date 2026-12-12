@@ -1,7 +1,9 @@
 import { AnimatePresence, motion } from "motion/react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { ExtensionsShell } from "./components/extensions/ExtensionsShell";
 import { LaunchSequence } from "./components/LaunchSequence";
+import { Onboarding, readyToGreet } from "./components/Onboarding";
 import { SettingsShell } from "./components/settings/SettingsShell";
 import { Sidebar } from "./components/Sidebar";
 import { ViewFrame } from "./components/ViewFrame";
@@ -15,6 +17,22 @@ import { useTheme } from "./lib/theme";
 import { isTauri } from "./lib/sidecar";
 
 const NARROW_QUERY = "(max-width: 760px)";
+// Set once Tesseract has greeted in this app run, so a webview reload doesn't greet again.
+const GREETED_KEY = "tesseract.greeted";
+
+/** Run once the window is actually on screen: the app may start hidden in the tray. */
+function whenVisible(run: () => void) {
+  if (document.visibilityState === "visible") {
+    run();
+    return;
+  }
+  const onChange = () => {
+    if (document.visibilityState !== "visible") return;
+    document.removeEventListener("visibilitychange", onChange);
+    run();
+  };
+  document.addEventListener("visibilitychange", onChange);
+}
 
 function navigate(path: string, replace = false) {
   const hash = `#${path}`;
@@ -40,6 +58,9 @@ function App() {
   const reduced = useReducedMotionPreference();
   const theme = useTheme();
   const [sidebarOpen, setSidebarOpen] = useState(() => !window.matchMedia(NARROW_QUERY).matches);
+  const [onboarding, setOnboarding] = useState(false);
+  // The app opening (not a link to a chat or Settings) is when Tesseract greets.
+  const launchGreeting = useRef(route.view === "home" && !sessionStorage.getItem(GREETED_KEY));
 
   const activeId = route.view === "chat" ? route.chatId : null;
   const { refresh: refreshChats } = chats;
@@ -51,11 +72,25 @@ function App() {
     },
   });
 
-  // "Home" opens the most recent chat, or a fresh one when there are none.
+  // "Home" opens the most recent chat, or a fresh one when there are none or a greeting is coming.
   useEffect(() => {
-    if (route.view !== "home" || chats.status === "loading") return;
-    navigate(chats.chats[0] ? `/chat/${chats.chats[0].id}` : "/chat/new", true);
+    if (route.view !== "home") return;
+    if (launchGreeting.current) navigate("/chat/new", true);
+    else if (chats.status !== "loading") navigate(chats.chats[0] ? `/chat/${chats.chats[0].id}` : "/chat/new", true);
   }, [route.view, chats.status, chats.chats]);
+
+  // Greet once per app run, as soon as the assistant is up and the window is visible; first run gets onboarding.
+  const { greet } = chat;
+  useEffect(() => {
+    if (!launchGreeting.current || sidecar.state !== "online") return;
+    launchGreeting.current = false;
+    sessionStorage.setItem(GREETED_KEY, "1");
+    whenVisible(() => {
+      readyToGreet()
+        .then((ready) => (ready ? void greet() : setOnboarding(true)))
+        .catch(() => undefined); // no greeting is better than a broken one
+    });
+  }, [sidecar.state, greet]);
 
   // Re-read the list when the assistant comes back online.
   useEffect(() => {
@@ -90,19 +125,28 @@ function App() {
   );
 
   // Chats share one view so the composer stays put; Workspace animates the conversation itself.
-  const viewKey = route.view === "settings" ? "settings" : "chat";
+  const viewKey = route.view === "settings" || route.view === "extensions" ? route.view : "chat";
   const variants = reduced ? calmVariants : viewVariants;
   const title = chats.chats.find((item) => item.id === activeId)?.title || "New chat";
 
   return (
     <div className={`app${sidebarOpen ? "" : " sidebar-collapsed"}`}>
       <LaunchSequence />
+      {onboarding && (
+        <Onboarding
+          onClose={(finished) => {
+            setOnboarding(false);
+            if (finished) void greet();
+          }}
+        />
+      )}
       <a className="skip-link" href="#main">Skip to content</a>
       <Sidebar
         chats={chats.chats}
         status={chats.status}
         activeId={activeId}
         settingsOpen={route.view === "settings"}
+        extensionsOpen={route.view === "extensions"}
         query={chats.query}
         sidecar={sidecar.state}
         open={sidebarOpen}
@@ -131,6 +175,7 @@ function App() {
                   onOpenSidebar={() => setSidebarOpen(true)}
                 />
               )}
+              {route.view === "extensions" && <ExtensionsShell tab={route.tab} />}
               {route.view === "settings" && (
                 <SettingsShell
                   section={route.section}

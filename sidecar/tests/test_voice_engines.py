@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -261,7 +261,10 @@ class PiperTests(unittest.TestCase):
         engine._initialized = True
         engine._piper = MagicMock()
         engine._piper.synthesize_wav.side_effect = lambda _text, wav, _config: (wav.setnchannels(1), wav.setsampwidth(2), wav.setframerate(16000))
-        result = engine.synthesize("hi")
+        fake_piper = ModuleType("piper")
+        fake_piper.SynthesisConfig = lambda **kwargs: SimpleNamespace(**kwargs)
+        with patch.dict(sys.modules, {"piper": fake_piper}):
+            result = engine.synthesize("hi")
         self.addCleanup(Path(result.data["audio_path"]).unlink, missing_ok=True)
         self.assertEqual(engine._piper.synthesize_wav.call_args.args[2].length_scale, 0.5)
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApprovalDecision, ChatEvent, answerApproval, replyToApproval, streamChat } from "../services/api";
+import { ApprovalDecision, ChatEvent, answerApproval, replyToApproval, streamChat, streamGreeting } from "../services/api";
 import { StoredMessage, getChat, updateChat } from "../services/chats";
 import { DEFAULT_MODEL, getSettings } from "../services/settings";
 import { ApprovalState, Message, applyEvent, markPendingStopped } from "../lib/chatEvents";
@@ -8,6 +8,8 @@ import { SidecarError, errorMessage } from "../lib/sidecar";
 export type { Message, ToolActivity } from "../lib/chatEvents";
 
 const APPROVAL_ENDED = "This request has already ended.";
+
+export type GreetingState = { status: "idle" | "pending" } | { status: "failed"; message: string; code?: string };
 
 function fromStored(message: StoredMessage): Message {
   return {
@@ -40,6 +42,7 @@ export function useChat(chatId: string | null, { ensureChat, onCreated, onTurnSa
   const [loadError, setLoadError] = useState("");
   const abortRef = useRef<{ chatId: string; controller: AbortController } | null>(null);
   const [draftModel, setDraftModel] = useState<string | null>(null);
+  const [greeting, setGreeting] = useState<GreetingState>({ status: "idle" });
 
   useEffect(() => {
     getSettings()
@@ -151,6 +154,52 @@ export function useChat(chatId: string | null, { ensureChat, onCreated, onTurnSa
     [chatId, ensureChat, model, onCreated, onTurnSaved, updateMessage],
   );
 
+  /**
+   * Stream Tesseract's greeting into a new chat. The route switches to it with the first words, so a
+   * greeting that fails before then leaves no empty chat behind, only a quiet retry.
+   */
+  const greet = useCallback(async () => {
+    if (abortRef.current) return;
+    const controller = new AbortController();
+    const assistantId = crypto.randomUUID();
+    let created: { id: string; model: string } | null = null;
+    let shown = false;
+    setGreeting({ status: "pending" });
+    const onEvent = (event: ChatEvent) => {
+      if (event.kind === "chat") {
+        created = event.chat;
+        abortRef.current = { chatId: event.chat.id, controller };
+        return;
+      }
+      if (!created || (!shown && event.kind !== "content")) {
+        if (event.kind === "error") setGreeting({ status: "failed", message: event.message, code: event.code });
+        return;
+      }
+      const id = created.id;
+      if (!shown) {
+        shown = true;
+        heldChats.current.add(id);
+        setMessagesByChat((all) => ({ ...all, [id]: [{ id: assistantId, role: "assistant", content: "", tools: [], approvals: [] }] }));
+        setModelsByChat((all) => ({ ...all, [id]: created!.model }));
+        setStreamingChat(id);
+        setGreeting({ status: "idle" });
+        onCreated(id);
+      }
+      updateMessage(id, assistantId, (message) => applyEvent(message, event));
+    };
+    abortRef.current = { chatId: "", controller };
+    try {
+      await streamGreeting(onEvent, controller.signal);
+      if (!shown) setGreeting((current) => (current.status === "pending" ? { status: "failed", message: "Tesseract couldn't say hello just now." } : current));
+    } catch (error) {
+      if (!shown) setGreeting({ status: "failed", message: errorMessage(error) });
+    } finally {
+      abortRef.current = null;
+      setStreamingChat(null);
+      if (shown) onTurnSaved();
+    }
+  }, [onCreated, onTurnSaved, updateMessage]);
+
   const stop = useCallback(() => abortRef.current?.controller.abort(), []);
 
   const updateCard = useCallback((id: string, approvalId: string, change: (card: ApprovalState) => ApprovalState) => {
@@ -219,6 +268,8 @@ export function useChat(chatId: string | null, { ensureChat, onCreated, onTurnSa
     model,
     setModel,
     sendMessage,
+    greet,
+    greeting,
     stop,
     pendingApproval,
     answer,

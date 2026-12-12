@@ -23,6 +23,8 @@ export interface Message {
 
 export function applyEvent(message: Message, event: ChatEvent): Message {
   switch (event.kind) {
+    case "chat":
+      return message;
     case "content":
       return { ...message, content: message.content + event.text };
     case "error":

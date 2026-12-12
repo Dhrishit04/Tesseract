@@ -103,6 +103,14 @@ class SkillRegistry:
                 except Exception:
                     logger.exception(f"Failed to instantiate skill '{name}' from {module_name}")
 
+    def register(self, skill: SkillBase) -> None:
+        """Add a skill that isn't a module here, such as an MCP server's tool; it replaces one of the same name."""
+        self._skills[skill.name] = skill
+
+    def unregister_prefix(self, prefix: str) -> None:
+        for name in [name for name in self._skills if name.startswith(prefix)]:
+            del self._skills[name]
+
     def get_skill(self, name: str) -> SkillBase | None:
         """Get a skill by name."""
         return self._skills.get(name)
