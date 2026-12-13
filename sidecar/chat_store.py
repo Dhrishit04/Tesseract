@@ -40,6 +40,22 @@ CREATE TABLE IF NOT EXISTS memories (
 );
 """
 MEMORY_LIMIT = 500  # characters kept per memory
+MAX_MEMORIES = 2000  # past this, the least recently used memory makes room for a new one
+# Word-stemmed search over memories, kept in step with the table by triggers.
+MEMORY_SEARCH_SCHEMA = """
+CREATE VIRTUAL TABLE memories_fts USING fts5(text, content='memories', content_rowid='rowid', tokenize='porter');
+CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN
+    INSERT INTO memories_fts(rowid, text) VALUES (new.rowid, new.text);
+END;
+CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+END;
+CREATE TRIGGER memories_au AFTER UPDATE OF text ON memories BEGIN
+    INSERT INTO memories_fts(memories_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+    INSERT INTO memories_fts(rowid, text) VALUES (new.rowid, new.text);
+END;
+INSERT INTO memories_fts(memories_fts) VALUES ('rebuild');
+"""
 
 
 def db_path() -> str:
@@ -95,6 +111,8 @@ class ChatStore:
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA)
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'memories_fts'").fetchone():
+                conn.executescript(MEMORY_SEARCH_SCHEMA)  # also indexes memories saved before search existed
         except sqlite3.DatabaseError:
             conn.close()
             raise
@@ -194,7 +212,22 @@ class ChatStore:
                 "INSERT INTO memories (id, text, source, created_at, last_used_at) VALUES (?, ?, ?, ?, ?)",
                 tuple(memory.values()),
             )
+            self._conn.execute(
+                "DELETE FROM memories WHERE id IN (SELECT id FROM memories ORDER BY last_used_at DESC, created_at DESC"
+                " LIMIT -1 OFFSET ?)", (MAX_MEMORIES,))
         return memory
+
+    def search_memories(self, query: str, limit: int = 20) -> list[dict]:
+        """Best matches first, any word counting and word forms folded ("sister's birthdays" finds "sister ... birthday")."""
+        words = ['"' + word.replace('"', "") + '"' for word in query.split() if word.replace('"', "")]
+        if not words:
+            return self.list_memories(limit=limit)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT memories.* FROM memories_fts JOIN memories ON memories.rowid = memories_fts.rowid"
+                " WHERE memories_fts MATCH ? ORDER BY bm25(memories_fts), memories.last_used_at DESC LIMIT ?",
+                (" OR ".join(words), int(limit))).fetchall()
+        return [dict(row) for row in rows]
 
     def list_memories(self, query: str = "", limit: Optional[int] = None) -> list[dict]:
         """Memories, most recently used first; a query keeps those containing every word of it."""

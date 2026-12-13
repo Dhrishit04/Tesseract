@@ -15,6 +15,7 @@ READ = {
     "desktop_automation.list_windows", "desktop_automation.get_elements", "desktop_automation.get_text",
     "desktop_automation.screenshot", "desktop_automation.find_elements", "desktop_automation.close",
     "office.read_document", "office.read_excel", "app_launcher.list_windows", "app_launcher.list_apps",
+    "whatsapp.list_chats",
     "desktop_automation.wait_for", "office.live_read_range", "office.live_read",
     "memory.search", "skills.load",
 }

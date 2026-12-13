@@ -1,6 +1,7 @@
 use tauri::Manager;
 
 pub mod settings;
+pub mod update;
 pub mod voice;
 
 /// Hide the main window if it is visible, otherwise bring it to the front.

@@ -92,6 +92,8 @@ def _reply(messages: list[dict]) -> list[dict]:
 
     prompt = str(last.get("content", ""))
     lowered = prompt.lower()
+    if lowered.startswith("tidy this note: "):  # what the notes plugin's /notes:go command expands to
+        return [{"content": "Tidied: " + prompt[len("tidy this note: "):]}]
     if lowered.startswith("remember that "):
         return _call("memory__remember", {"text": prompt[len("remember that "):]})
     if "echo via mcp" in lowered:

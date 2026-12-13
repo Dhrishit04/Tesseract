@@ -22,6 +22,7 @@ export interface McpServer {
   status: ServerStatus;
   error: string;
   tools: { name: string; description: string; read_only: boolean }[];
+  prompts?: { name: string; description: string }[];
   config: McpServerConfig;
 }
 
@@ -37,6 +38,7 @@ export interface PluginDetails {
   description: string;
   version: string | null;
   skills: { name: string; description: string }[];
+  commands?: { name: string; description: string }[];
   mcp_servers: PluginServer[];
   unsupported: string[];
 }

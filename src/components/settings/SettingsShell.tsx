@@ -16,6 +16,8 @@ import { LegalPage } from "../LegalPage";
 import { StartupSection } from "../StartupSection";
 import { AboutSection } from "./AboutSection";
 import { AppearanceSection } from "./AppearanceSection";
+import { BackupSection } from "./BackupSection";
+import { LogsSection } from "./LogsSection";
 import { MemorySection } from "./MemorySection";
 import { PermissionsSection } from "./PermissionsSection";
 import { AutomationSection, ModelsSection, ProfileSection, VoiceSection, validateSettings } from "./formSections";
@@ -30,6 +32,8 @@ const SECTIONS: { id: SectionId; label: string; desktopOnly?: boolean }[] = [
   { id: "voice", label: "Voice" },
   { id: "automation", label: "Automation" },
   { id: "startup", label: "Startup", desktopOnly: true },
+  { id: "backup", label: "Backup" },
+  { id: "logs", label: "Logs" },
   { id: "about", label: "About" },
 ];
 
@@ -170,6 +174,8 @@ export function SettingsShell({ section, legal, sidecar, theme, onThemeChange }:
         {section === "voice" && <VoiceSection {...formProps} />}
         {section === "automation" && <AutomationSection {...formProps} />}
         {section === "startup" && <StartupSection />}
+        {section === "backup" && <BackupSection />}
+        {section === "logs" && <LogsSection />}
         {section === "about" && <AboutSection sidecar={sidecar} configPath={configPath} onReset={reset} />}
         {(FORM_SECTIONS.has(section) || dirty) && (
           <div className="save-bar">

@@ -1,8 +1,9 @@
 import { AnimatePresence, motion } from "motion/react";
-import { FormEvent, KeyboardEvent, useRef, useState } from "react";
+import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 import type { ChatState } from "../hooks/useChat";
 import type { SidecarState } from "../hooks/useSidecarStatus";
 import { SPRING_PRESS, calmVariants, chatVariants, useReducedMotionPreference } from "../lib/motion";
+import { SlashCommand, listCommands, matchCommands } from "../services/commands";
 import { MessageView } from "./MessageView";
 import { ModelPicker } from "./ModelPicker";
 import { SmoothScroll } from "./SmoothScroll";
@@ -35,6 +36,22 @@ export function Workspace({ chat, chatId, title, sidecar, onRetrySidecar, onOpen
   const { messages, loading, loadError, isLoading, busyElsewhere, model, setModel, sendMessage, stop, pendingApproval, answer, reply, greeting, greet } = chat;
   const [draft, setDraft] = useState("");
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const [commands, setCommands] = useState<SlashCommand[] | null>(null);
+  const [activeCommand, setActiveCommand] = useState(0);
+  const [menuClosed, setMenuClosed] = useState(false);
+  const suggestions = menuClosed || !commands ? [] : matchCommands(commands, draft);
+
+  // Fetched when the first "/" is typed, so a new plugin shows up without a reload.
+  useEffect(() => {
+    if (draft === "/") listCommands().then(setCommands, () => setCommands([]));
+    if (!draft.startsWith("/")) setMenuClosed(false);
+    setActiveCommand(0);
+  }, [draft]);
+
+  const pickCommand = (command: SlashCommand) => {
+    setDraft(`/${command.name} `);
+    inputRef.current?.focus();
+  };
   const reduced = useReducedMotionPreference();
 
   const submit = (event?: FormEvent) => {
@@ -51,6 +68,23 @@ export function Workspace({ chat, chatId, title, sidecar, onRetrySidecar, onOpen
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (suggestions.length) {
+      const moves: Record<string, number> = { ArrowDown: 1, ArrowUp: -1 };
+      if (event.key in moves) {
+        event.preventDefault();
+        setActiveCommand((index) => (index + moves[event.key] + suggestions.length) % suggestions.length);
+        return;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        pickCommand(suggestions[Math.min(activeCommand, suggestions.length - 1)]);
+        return;
+      }
+      if (event.key === "Escape") {
+        setMenuClosed(true);
+        return;
+      }
+    }
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
       submit();
@@ -159,6 +193,26 @@ export function Workspace({ chat, chatId, title, sidecar, onRetrySidecar, onOpen
       </SmoothScroll>
 
       <form className="composer" onSubmit={submit}>
+        {suggestions.length > 0 && (
+          <ul id="slash-commands" className="slash-menu" role="listbox" aria-label="Commands">
+            {suggestions.map((command, index) => (
+              <li
+                key={command.name}
+                id={`slash-${index}`}
+                role="option"
+                aria-selected={index === activeCommand}
+                onMouseDown={(event) => {
+                  event.preventDefault(); // keep focus in the text box
+                  pickCommand(command);
+                }}
+              >
+                <span className="slash-name">/{command.name}</span>
+                {command.argument_hint && <span className="slash-hint">{command.argument_hint}</span>}
+                {command.description && <span className="slash-description">{command.description}</span>}
+              </li>
+            ))}
+          </ul>
+        )}
         <label htmlFor="prompt" className="visually-hidden">Message Tesseract</label>
         <textarea
           id="prompt"
@@ -167,8 +221,13 @@ export function Workspace({ chat, chatId, title, sidecar, onRetrySidecar, onOpen
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={onKeyDown}
-          placeholder="Talk to Tesseract"
+          placeholder="Talk to Tesseract, or type / for commands"
           aria-describedby="composer-hint"
+          role="combobox"
+          aria-expanded={suggestions.length > 0}
+          aria-controls="slash-commands"
+          aria-autocomplete="list"
+          aria-activedescendant={suggestions.length ? `slash-${activeCommand}` : undefined}
         />
         <div className="composer-actions">
           {pendingApproval && <button type="submit" className="primary-button" disabled={!draft.trim()}>Reply</button>}

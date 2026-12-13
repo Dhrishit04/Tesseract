@@ -3,7 +3,7 @@
 import os
 import subprocess
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 
 def target_triple() -> str:
@@ -16,19 +16,30 @@ def target_triple() -> str:
 
 sidecar_root = Path(SPECPATH)
 hiddenimports = []
-for package in ("automation", "auth", "extensions", "llm", "skills", "voice", "mcp"):
+for package in ("automation", "auth", "extensions", "llm", "skills", "voice"):
     hiddenimports.extend(collect_submodules(package))
+# mcp.cli needs typer, which only the mcp[cli] extra installs; the sidecar never uses it.
+hiddenimports.extend(collect_submodules("mcp", filter=lambda name: not name.startswith("mcp.cli")))
+
+# Files these packages load at run time, which imports don't pull in: espeak data and models for voice,
+# and Playwright's Node driver, without which web automation can't start a browser.
+datas = []
+for package in ("piper", "openwakeword", "faster_whisper", "playwright"):
+    try:
+        datas += collect_data_files(package)
+    except Exception:
+        pass  # built without voice support
 
 analysis = Analysis(
     [str(sidecar_root / "main.py")],
     pathex=[str(sidecar_root)],
     binaries=[],
-    datas=[],
+    datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=["mcp.cli"],
     noarchive=False,
 )
 

@@ -41,6 +41,9 @@ function PluginContents({ plugin }: Readonly<{ plugin: PluginDetails }>) {
       {plugin.skills.length > 0 && (
         <p className="field-hint">Skills: {plugin.skills.map((skill) => skill.name).join(", ")}</p>
       )}
+      {(plugin.commands?.length ?? 0) > 0 && (
+        <p className="field-hint">Commands: {plugin.commands?.map((command) => `/${plugin.name}:${command.name}`).join(", ")}</p>
+      )}
       {plugin.mcp_servers.length > 0 && (
         <p className="field-hint">MCP servers: {plugin.mcp_servers.map((server) => server.name).join(", ")}</p>
       )}

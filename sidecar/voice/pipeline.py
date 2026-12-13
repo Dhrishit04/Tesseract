@@ -27,7 +27,9 @@ class VoicePipeline:
         3. Silence detected → stop recording, transcribe
         4. Send transcription to LLM for response
         5. Speak LLM response aloud (via TTSEngine)
-        6. Return to wake word listening
+        6. With follow-up on, listen again without the wake word; else return to wake word listening
+
+    With barge-in on, saying the wake word while Tesseract speaks stops it and listens.
     """
 
     def __init__(self):
@@ -40,6 +42,10 @@ class VoicePipeline:
         # Loop the server runs on; wake word callbacks arrive on the audio thread.
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
+        # Set from voice settings by the server; off here so a bare pipeline does one plain turn.
+        self.follow_up = False
+        self.barge_in = False
+
         # These get set by the server after initialization
         self._wake_word_skill = None
         self._stt_skill = None
@@ -50,6 +56,9 @@ class VoicePipeline:
         self._wake_word_skill = wake_word_skill
         self._stt_skill = stt_skill
         self._tts_skill = tts_skill
+
+    def configure(self, follow_up: bool, barge_in: bool) -> None:
+        self.follow_up, self.barge_in = bool(follow_up), bool(barge_in)
 
     def set_llm_handler(self, handler: Callable):
         """Set the async function that sends text to LLM and returns response text.
@@ -172,37 +181,31 @@ class VoicePipeline:
 
             # 2-4. Record until the owner goes quiet, then transcribe
             transcribed_text = await self._listen()
-            if transcribed_text is None:
-                return
-            if not transcribed_text:
+            if transcribed_text == "":
                 logger.info("Empty transcription, returning to listening")
-                self._emit_state("listening")
-                return
+            while transcribed_text:
+                if self._on_transcription:
+                    self._on_transcription(transcribed_text)
 
-            if self._on_transcription:
-                self._on_transcription(transcribed_text)
+                # 5. Send to LLM
+                self._emit_state("thinking")
+                if self._llm_handler:
+                    try:
+                        response_text = await self._llm_handler(transcribed_text)
+                    except Exception:
+                        logger.exception("LLM handler error")
+                        response_text = "I'm sorry, I encountered an error processing your request."
+                else:
+                    response_text = f"I heard you say: {transcribed_text}"
 
-            # 5. Send to LLM
-            self._emit_state("thinking")
-            response_text = ""
-            if self._llm_handler:
-                try:
-                    response_text = await self._llm_handler(transcribed_text)
-                except Exception:
-                    logger.exception("LLM handler error")
-                    response_text = "I'm sorry, I encountered an error processing your request."
-            else:
-                response_text = f"I heard you say: {transcribed_text}"
+                if self._on_response:
+                    self._on_response(response_text)
 
-            if self._on_response:
-                self._on_response(response_text)
-
-            # 6. Speak response
-            if response_text:
-                self._emit_state("speaking")
-                speak_result = await self._tts_skill.speak(response_text)
-                if not speak_result.success:
-                    logger.error(f"TTS failed: {speak_result.error}")
+                # 6. Speak, then keep the conversation going while the owner does
+                interrupted = await self._speak(response_text) if response_text else False
+                if not (interrupted or self.follow_up):
+                    break
+                transcribed_text = await self._listen()  # nothing said within a few seconds ends it
 
         except Exception:
             logger.exception("Conversation turn error")
@@ -216,6 +219,36 @@ class VoicePipeline:
                 self._emit_state("listening")
                 self._wake_word_skill.set_detection_callback(self._on_wake_word_detected)
                 await self._wake_word_skill.start_listening()
+
+    async def _speak(self, text: str) -> bool:
+        """Say the reply; True when the owner cut in with the wake word, which stops it at once."""
+        self._emit_state("speaking")
+        if not (self.barge_in and self._wake_word_skill):
+            result = await self._tts_skill.speak(text)
+            if not result.success:
+                logger.error(f"TTS failed: {result.error}")
+            return False
+
+        loop = asyncio.get_running_loop()
+        cut_in = asyncio.Event()
+        self._wake_word_skill.set_detection_callback(lambda _keyword: loop.call_soon_threadsafe(cut_in.set))
+        await self._wake_word_skill.start_listening()
+        speaking = asyncio.create_task(self._tts_skill.speak(text))
+        waiting = asyncio.create_task(cut_in.wait())
+        try:
+            await asyncio.wait({speaking, waiting}, return_when=asyncio.FIRST_COMPLETED)
+            if cut_in.is_set():
+                await self._tts_skill.stop()
+            result = await asyncio.wait_for(speaking, 10)
+            if not result.success:
+                logger.error(f"TTS failed: {result.error}")
+        except asyncio.TimeoutError:
+            logger.error("Speech didn't stop after being interrupted")
+        finally:
+            waiting.cancel()
+            await self._wake_word_skill.stop_listening()
+            self._wake_word_skill.set_detection_callback(self._on_wake_word_detected)
+        return cut_in.is_set()
 
     async def _listen(self, max_seconds: Optional[float] = None) -> Optional[str]:
         """Record one utterance and return its text: empty when nothing was said, None when that failed."""

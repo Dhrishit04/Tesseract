@@ -57,6 +57,37 @@ class MemoryStoreTests(unittest.TestCase):
         self.store.touch_memories([old["id"]])
         self.assertEqual(self.store.list_memories(limit=1)[0]["text"], "Likes tea")
 
+    def test_search_ranks_by_meaning_words_and_follows_edits(self):
+        birthday = self.store.add_memory("Sister Priya's birthday is on 4 May")
+        self.store.add_memory("Works at Acme as a designer")
+        self.assertEqual([m["text"] for m in self.store.search_memories("my sisters birthdays")], [birthday["text"]])
+        self.store.update_memory(birthday["id"], "Priya turns 30 in May")
+        self.assertEqual(self.store.search_memories("birthday"), [])
+        self.assertEqual(len(self.store.search_memories("priya")), 1)
+        self.store.delete_memory(birthday["id"])
+        self.assertEqual(self.store.search_memories("priya"), [])
+        self.assertEqual(len(self.store.search_memories('"" ')), 1)  # nothing to search: the recent ones
+
+    def test_oldest_unused_memory_makes_room(self):
+        with patch("chat_store.MAX_MEMORIES", 2):
+            first = self.store.add_memory("One")
+            self.store.add_memory("Two")
+            self.store.touch_memories([first["id"]])
+            self.store.add_memory("Three")
+        self.assertEqual(sorted(m["text"] for m in self.store.list_memories()), ["One", "Three"])
+
+    def test_memories_saved_before_search_existed_are_found(self):
+        import sqlite3
+
+        path = os.path.join(self.tmp.name, "old.db")
+        with sqlite3.connect(path) as old:
+            old.executescript(chat_store.SCHEMA)
+            old.execute("INSERT INTO memories VALUES ('a', 'Allergic to peanuts', '', 1, 1)")
+        old.close()
+        reopened = ChatStore(path)
+        self.assertEqual(len(reopened.search_memories("peanut")), 1)
+        reopened.close()
+
     def test_recent_chats_skip_empty_ones(self):
         empty = self.store.create_chat("m", "Empty")
         chat = self.store.create_chat("m", "Budget")

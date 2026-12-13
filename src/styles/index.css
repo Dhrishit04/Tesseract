@@ -663,3 +663,36 @@ kbd {
 .install-confirm ul { margin: 0; padding-left: var(--s-4); }
 .install-confirm code, .extension-tools code { overflow-wrap: anywhere; }
 @media (max-width: 760px) { .transport-cards { grid-template-columns: minmax(0, 1fr); } }
+
+/* Settings → Logs */
+.log-picker { display: flex; align-items: end; gap: var(--s-2); flex-wrap: wrap; }
+.log-view {
+  max-height: 420px; overflow: auto; margin: 0; padding: var(--s-3);
+  border-radius: var(--r-input); background: var(--surface-strong); border: 1px solid var(--line-strong);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12px; line-height: 1.5;
+  white-space: pre-wrap; word-break: break-word;
+}
+
+/* One-time downloads */
+.download-card { display: grid; gap: var(--s-2); padding: var(--s-3); margin-bottom: var(--s-3); border-radius: var(--r-input); background: var(--surface-strong); border: 1px solid var(--line-strong); justify-items: start; }
+.download-title { margin: 0; font-weight: 600; }
+.download-card progress { width: 100%; accent-color: var(--accent); }
+
+/* App update offer */
+.update-notice { display: flex; align-items: center; gap: var(--s-3); flex-wrap: wrap; padding: var(--s-2) var(--s-4); border-bottom: 1px solid var(--line-strong); background: var(--surface-strong); }
+.update-notice > span:first-child { flex: 1; }
+
+/* Check-ins */
+.checkin-notices { position: fixed; top: var(--s-4); right: var(--s-4); z-index: 40; display: grid; gap: var(--s-2); margin: 0; padding: 0; list-style: none; max-width: min(380px, calc(100vw - 2 * var(--s-4))); }
+.checkin-notice { display: flex; align-items: start; gap: var(--s-2); padding: var(--s-3); border-radius: var(--r-input); background: var(--surface-strong); border: 1px solid var(--line-strong); box-shadow: 0 8px 24px rgb(0 0 0 / 0.25); }
+.checkin-notice span { flex: 1; }
+
+/* Slash commands */
+.composer { position: relative; }
+.slash-menu { position: absolute; left: 0; right: 0; bottom: calc(100% + var(--s-2)); z-index: 20; margin: 0; padding: var(--s-1); list-style: none; max-height: 280px; overflow: auto; border-radius: var(--r-input); background: var(--surface-strong); border: 1px solid var(--line-strong); box-shadow: var(--shadow-float); }
+.slash-menu li { display: grid; grid-template-columns: auto 1fr; gap: 2px var(--s-2); padding: var(--s-2); border-radius: calc(var(--r-input) - 2px); cursor: pointer; }
+.slash-menu li[aria-selected="true"] { background: var(--accent-soft); }
+.slash-name { font-weight: 600; }
+.slash-hint { color: var(--ink-3); }
+.slash-description { grid-column: 1 / -1; color: var(--ink-2); font-size: var(--t-xs); }
+.suggested-servers { margin-top: var(--s-5); display: grid; gap: var(--s-2); }
