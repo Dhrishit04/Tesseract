@@ -41,7 +41,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEI2MDVGODJFOEFFNzUzRUMKUldUc1UrZUtMdmdGdHQvcjNJZmFRM1ZLdCtocXdlWmF2RFdMMFkxQ0ZnNy91VnIwc2orMlU2WW8K",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVDNjdBOTk1MzMwQjhCMDcKUldRSGl3c3psYWxuN09wQVI1U1dORGJnaVZmSEkwQlJXZEtFN1NFb0pzd3o1Mnl5aU1OLzRsMGEK",
       "endpoints": [
         "https://github.com/Dhrishit04/Tesseract/releases/latest/download/latest.json"
       ],
