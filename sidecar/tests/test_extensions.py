@@ -53,6 +53,27 @@ class ConfigTests(PrivateHome, unittest.TestCase):
         Path(self.home.name, ".tesseract", "extensions.json").write_text('{"mcpServers": [1]}', encoding="utf-8")
         self.assertEqual(load_extensions()["mcpServers"], {})
 
+    def test_env_and_headers_live_in_the_vault(self):
+        from secret_store import get_secret
+
+        file = Path(self.home.name, ".tesseract", "extensions.json")
+        file.parent.mkdir()
+        file.write_text(json.dumps({"mcpServers": {  # a file from before the vault
+            "local": {"command": "npx", "env": {"API_KEY": "sk-1"}},
+            "remote": {"type": "http", "url": "https://x/mcp", "headers": {"Authorization": "Bearer t"}}}}), encoding="utf-8")
+        config = load_extensions()
+        self.assertEqual(config["mcpServers"]["local"]["env"], {"API_KEY": "sk-1"})
+        self.assertNotIn("sk-1", file.read_text(encoding="utf-8"))
+        self.assertNotIn("Bearer", file.read_text(encoding="utf-8"))
+        self.assertEqual(load_extensions(), config)
+
+        del config["mcpServers"]["local"]
+        save_extensions(config)
+        self.assertEqual(list(get_secret("mcp_server_secrets")), ["remote"])
+        del config["mcpServers"]["remote"]
+        save_extensions(config)
+        self.assertIsNone(get_secret("mcp_server_secrets"))
+
     def test_server_validation(self):
         self.assertIsNone(validate_server({"command": "npx", "args": ["-y", "x"]}))
         self.assertIsNone(validate_server({"type": "http", "url": "https://example.com/mcp"}))

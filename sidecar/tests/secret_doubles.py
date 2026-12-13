@@ -15,8 +15,11 @@ class PrivateHome:
         self.home = tempfile.TemporaryDirectory()
         self.home_patch = patch("os.path.expanduser", return_value=self.home.name)
         self.home_patch.start()
+        self.home_keyring = keyring.get_keyring()
+        keyring.set_keyring(MemoryKeyring())  # the vault's key must never reach the real credential store
 
     def tearDown(self):
+        keyring.set_keyring(self.home_keyring)
         self.home_patch.stop()
         self.home.cleanup()
 
