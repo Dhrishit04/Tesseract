@@ -101,6 +101,37 @@ class McpToolSkill(SkillBase):
         return await self._manager.call_tool(self.server, self.tool, kwargs)
 
 
+class McpResourceSkill(SkillBase):
+    """A server's resources (files, records, pages it offers to read): list them, or read one by URI."""
+
+    kind = "read"
+
+    def __init__(self, manager: "McpManager", server: str, reading: bool):
+        self._manager, self.server, self.reading = manager, server, reading
+        self._name = skill_name(server, "read_resource" if reading else "list_resources")
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def description(self) -> str:
+        if self.reading:
+            return f"[{self.server}] Read one resource the {self.server} MCP server offers, by its URI from list_resources."
+        return f"[{self.server}] List the resources (files, records, pages) the {self.server} MCP server offers to read."
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        if self.reading:
+            return {"type": "object", "properties": {"uri": {"type": "string", "description": "The resource's URI"}}, "required": ["uri"]}
+        return {"type": "object", "properties": {}}
+
+    async def execute(self, **kwargs: Any) -> SkillResult:
+        if self.reading:
+            return await self._manager.read_resource(self.server, str(kwargs.get("uri") or ""))
+        return await self._manager.list_resources(self.server)
+
+
 def _result(result) -> SkillResult:
     parts = []
     for block in result.content or []:
@@ -176,6 +207,7 @@ class ServerState:
     status: str = "connecting"  # connecting | connected | failed | needs_auth | disabled
     error: str = ""
     tools: list[dict] = field(default_factory=list)
+    prompts: list[dict] = field(default_factory=list)
     client: Any = None
     task: Optional[asyncio.Task] = None
     lost: Optional[asyncio.Event] = None
@@ -185,7 +217,7 @@ class ServerState:
         config = self.config
         kind = config.get("type") or ("stdio" if "command" in config else "http")
         return {"name": self.name, "type": kind, "source": self.source, "status": self.status, "error": self.error,
-                "tools": self.tools, "config": config}
+                "tools": self.tools, "prompts": self.prompts, "config": config}
 
 
 class McpManager:
@@ -306,14 +338,14 @@ class McpManager:
                                        grant_types=["authorization_code", "refresh_token"], response_types=["code"])
         return OAuthClientProvider(state.config["url"], metadata, _VaultTokens(state.name), redirect, callback)
 
-    async def _list_tools(self, client) -> list:
-        tools, cursor = [], None
+    async def _pages(self, fetch, field_name: str) -> list:
+        items, cursor = [], None
         while True:
-            page = await client.list_tools(cursor=cursor) if cursor else await client.list_tools()
-            tools += page.tools
+            page = await fetch(cursor=cursor) if cursor else await fetch()
+            items += getattr(page, field_name)
             cursor = page.next_cursor
             if not cursor:
-                return tools
+                return items
 
     async def _run(self, state: ServerState, interactive: bool) -> None:
         delay = 1
@@ -324,10 +356,15 @@ class McpManager:
                 async with asyncio.timeout(None) as deadline:
                     deadline.reschedule(asyncio.get_running_loop().time() + (SIGN_IN_TIMEOUT_SECONDS if interactive else CONNECT_TIMEOUT_SECONDS))
                     async with client:
-                        tools = await self._list_tools(client)
+                        tools = await self._pages(client.list_tools, "tools")
+                        capabilities = client.server_capabilities
+                        prompts = await self._pages(client.list_prompts, "prompts") if capabilities.prompts else []
                         deadline.reschedule(None)
                         state.client = client
-                        self._register(state, tools)
+                        self._register(state, tools, bool(capabilities.resources))
+                        state.prompts = [{"name": p.name, "description": (p.description or p.title or "").strip(),
+                                          "arguments": [{"name": a.name, "required": bool(a.required)} for a in p.arguments or []]}
+                                         for p in prompts]
                         state.status, state.error, delay = "connected", "", 1
                         interactive = False
                         state.lost.clear()
@@ -366,17 +403,24 @@ class McpManager:
                 message += f" Server output: {tail}"
         return message
 
-    def _register(self, state: ServerState, tools: list) -> None:
+    def _register(self, state: ServerState, tools: list, resources: bool = False) -> None:
         registry = self._registry()
         self._unregister(state)
         skills = [McpToolSkill(self, state.name, tool) for tool in tools]
         for skill in skills:
             registry.register(skill)
         state.tools = [{"name": skill.tool, "description": skill._description, "read_only": skill.kind == "read"} for skill in skills]
+        if resources:
+            taken = {skill.name for skill in skills}  # a tool of the same name wins
+            for reading in (False, True):
+                resource_skill = McpResourceSkill(self, state.name, reading)
+                if resource_skill.name not in taken:
+                    registry.register(resource_skill)
 
     def _unregister(self, state: ServerState) -> None:
         self._registry().unregister_prefix(f"{PREFIX}{slug(state.name)}__")
         state.tools = []
+        state.prompts = []
 
     # --- Calls and sign-in -------------------------------------------------------
 
@@ -391,6 +435,42 @@ class McpManager:
             if not isinstance(error, (ValueError, TypeError)):
                 state.lost.set()  # reconnect in the background
             return SkillResult.failure(f"The {server} MCP server failed: {_describe(error)}")
+
+    async def _with_client(self, server: str, work) -> SkillResult:
+        state = self._servers.get(server)
+        if state is None or state.client is None:
+            return SkillResult.failure(f"The {server} MCP server is not connected.")
+        try:
+            return await work(state.client)
+        except Exception as error:  # noqa: BLE001
+            logger.warning("MCP request to %s failed: %s", server, _describe(error))
+            return SkillResult.failure(f"The {server} MCP server failed: {_describe(error)}")
+
+    async def list_resources(self, server: str) -> SkillResult:
+        async def work(client):
+            resources = await self._pages(client.list_resources, "resources")
+            return SkillResult.success({"resources": [
+                {"uri": str(r.uri), "name": r.title or r.name, "description": r.description or "", "mime_type": r.mime_type}
+                for r in resources[:200]]})
+        return await self._with_client(server, work)
+
+    async def read_resource(self, server: str, uri: str) -> SkillResult:
+        async def work(client):
+            parts = []
+            for content in (await client.read_resource(uri)).contents:
+                text = getattr(content, "text", None)
+                parts.append(text if text is not None else f"[{getattr(content, 'mime_type', None) or 'binary'} content omitted]")
+            return SkillResult.success({"uri": uri, "text": "\n".join(parts)[:RESULT_LIMIT]})
+        return await self._with_client(server, work)
+
+    async def get_prompt(self, server: str, prompt: str, arguments: dict[str, str]) -> str:
+        """The prompt's messages as one text, ready to send as the owner's message."""
+        state = self._servers.get(server)
+        if state is None or state.client is None:
+            raise RuntimeError(f"The {server} MCP server is not connected.")
+        result = await state.client.get_prompt(prompt, arguments or None)
+        texts = [getattr(message.content, "text", "") for message in result.messages]
+        return "\n\n".join(text for text in texts if text)
 
     async def start_sign_in(self, name: str) -> str:
         """Reconnect with a browser sign-in and return the URL to open, or "" when no sign-in was needed."""

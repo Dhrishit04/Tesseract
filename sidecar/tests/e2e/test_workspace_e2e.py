@@ -668,7 +668,7 @@ class WorkspaceEndToEndTests(unittest.TestCase):
 
         page.get_by_role("link", name="Installed", exact=True).click()
         plugin = page.get_by_role("listitem", name="notes@team-tools")
-        plugin.get_by_text("Not supported in Tesseract: Commands").wait_for()
+        plugin.get_by_text("Commands: /notes:go").wait_for()
         plugin.get_by_text("Skills: tidy").wait_for()
 
         page.goto(f"{UI}/#/extensions/mcp")
@@ -681,6 +681,17 @@ class WorkspaceEndToEndTests(unittest.TestCase):
         page.keyboard.press("Enter")
         page.get_by_text("Loaded the skill. Use headings.").wait_for()
 
+        # Typing / offers the plugin's command; the chat keeps what was typed, the model gets the command.
+        box = page.get_by_label("Message Tesseract")
+        box.fill("/")
+        page.get_by_role("option", name="/notes:go").wait_for()
+        page.keyboard.press("Enter")
+        expect(box).to_have_value("/notes:go ")
+        box.press_sequentially("buy milk")
+        page.keyboard.press("Enter")
+        page.get_by_text("Tidied: buy milk").wait_for()
+        page.locator(".message-user", has_text="/notes:go buy milk").wait_for()
+
         page.goto(f"{UI}/#/extensions/plugins/installed")
         toggle = page.get_by_role("checkbox", name="Use notes")
         toggle.uncheck()
@@ -692,6 +703,33 @@ class WorkspaceEndToEndTests(unittest.TestCase):
         page.get_by_role("button", name="Remove").click()
         page.get_by_role("button", name="Remove marketplace").click()
         page.get_by_text("No marketplaces yet.", exact=False).wait_for()
+
+
+    def test_logs_and_backup_round_trip_in_settings(self):
+        from playwright.sync_api import expect
+
+        out = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # antivirus may still be scanning the zip
+        self.addCleanup(out.cleanup)
+        file = str(Path(out.name, "backup.zip"))
+        page = self.page
+        page.goto(f"{UI}/#/settings/logs")
+        page.get_by_role("heading", name="Logs").wait_for()
+
+        page.goto(f"{UI}/#/settings/backup")
+        page.get_by_label("Backup file").fill(file)
+        page.get_by_label("Password").fill("correct horse")
+        page.get_by_role("button", name="Back up").click()
+        page.get_by_text("Backed up to").wait_for()
+        self.assertTrue(Path(file).exists())
+
+        page.get_by_label("Password").fill("wrong password")
+        page.get_by_role("button", name="Restore").click()
+        page.get_by_role("button", name="Replace with backup").click()
+        page.get_by_text("Wrong password").wait_for()
+        page.get_by_label("Password").fill("correct horse")
+        page.get_by_role("button", name="Restore").click()
+        page.get_by_role("button", name="Replace with backup").click()
+        expect(page.get_by_text("Restored.")).to_be_visible()
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ export const CAPABILITY_GROUPS: CapabilityGroup[] = [
   { prefix: "calendar", title: "Google Calendar", summary: "List, create, change and delete events, and check when you are free.", requires: "google" },
   { prefix: "web_automation", title: "Web browser", summary: "Open pages in a separate Chromium window, click, type, read content and take screenshots.", requires: "automation" },
   { prefix: "desktop_automation", title: "Desktop apps", summary: "Find windows, read their controls, click, type, press shortcuts and scroll. Falls back to OCR when controls are not exposed, and can show the model screenshots if you allow it.", requires: "automation" },
+  { prefix: "whatsapp", title: "WhatsApp", summary: "See your WhatsApp Desktop chats and read one when you ask. Opening a chat marks it read, so Tesseract asks first. Windows only.", requires: "automation" },
   { prefix: "office", title: "Office documents", summary: "Work in open Excel, Word and PowerPoint documents, build real PivotTables, and read or edit Office files without opening them.", requires: "automation" },
 ];
 
@@ -61,6 +62,8 @@ const TOOL_LABELS: Record<string, string> = {
   "desktop_automation.resize_window": "Resizing a window",
   "desktop_automation.list_windows": "Listing open windows",
   "desktop_automation.close": "Ending desktop control",
+  "whatsapp.list_chats": "Checking WhatsApp",
+  "whatsapp.read_chat": "Reading a WhatsApp chat",
   "office.read_document": "Reading a document",
   "office.edit_document": "Editing a document",
   "office.create_pivot_table": "Building a pivot table",

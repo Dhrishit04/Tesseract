@@ -237,7 +237,7 @@ class OfficeAutomation:
         return resolved
 
     def _ensure_allowed(self, path: Path) -> None:
-        inside_root = self.allowed_root is None or path.is_relative_to(self.allowed_root)
+        inside_root = self.allowed_root is None or path.resolve().is_relative_to(self.allowed_root)
         if not (inside_root and is_allowed(path)):
             raise OfficeAutomationError(denied_message(path))
 

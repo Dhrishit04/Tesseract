@@ -15,6 +15,7 @@ READ = {
     "desktop_automation.list_windows", "desktop_automation.get_elements", "desktop_automation.get_text",
     "desktop_automation.screenshot", "desktop_automation.find_elements", "desktop_automation.close",
     "office.read_document", "office.read_excel", "app_launcher.list_windows", "app_launcher.list_apps",
+    "whatsapp.list_chats",
     "desktop_automation.wait_for", "office.live_read_range", "office.live_read",
     "memory.search", "skills.load",
 }
@@ -86,10 +87,6 @@ class AutomationToggleTests(unittest.TestCase):
         self.assertIn("office__read_document", names)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class McpReadOnlyTests(unittest.TestCase):
     def kind(self, **hints):
         from types import SimpleNamespace
@@ -131,3 +128,7 @@ class ReadFileLimitTests(unittest.TestCase):
         self.assertEqual(cut.data["content"], "é" * (filesystem.READ_LIMIT // 2))
         self.assertIn("first 200,000 bytes", cut.data["note"])
         self.assertEqual(whole.data, {"path": str(small.resolve()), "content": "hello"})
+
+
+if __name__ == "__main__":
+    unittest.main()

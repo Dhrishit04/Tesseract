@@ -15,6 +15,8 @@ export interface VoiceSettings {
   tts_voice: string;
   tts_speed: number;
   openrouter_tts_voice: string;
+  follow_up: boolean;
+  barge_in: boolean;
 }
 
 export interface AutomationSettings {
@@ -49,12 +51,14 @@ export interface Settings {
   file_access: string;
   google: GoogleAuthSettings;
   profile: ProfileSettings;
+  checkins: { enabled: boolean };
 }
 
 export const DEFAULT_MODEL = "anthropic/claude-3.5-sonnet";
 
 export const DEFAULT_SETTINGS: Settings = {
   default_model: DEFAULT_MODEL,
+  checkins: { enabled: true },
   voice: {
     voice_enabled: false,
     input_device: "",
@@ -66,6 +70,8 @@ export const DEFAULT_SETTINGS: Settings = {
     tts_engine: "piper",
     tts_voice: "en_US-lessac-medium",
     tts_speed: 1,
+    follow_up: true,
+    barge_in: true,
     openrouter_tts_voice: "alloy",
   },
   automation: {
@@ -94,6 +100,7 @@ function withDefaults(loaded: Partial<Settings>): Settings {
     automation: { ...DEFAULT_SETTINGS.automation, ...loaded.automation },
     google: { ...DEFAULT_SETTINGS.google, ...google },
     profile: { ...DEFAULT_SETTINGS.profile, ...loaded.profile },
+    checkins: { ...DEFAULT_SETTINGS.checkins, ...loaded.checkins },
   };
 }
 

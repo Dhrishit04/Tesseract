@@ -44,6 +44,35 @@ interface Draft {
 
 const EMPTY_DRAFT: Draft = { name: "", type: "stdio", command: "", args: "", env: "", url: "", headers: "" };
 
+/** Well-known servers to start from; each opens the form filled in, for you to check and finish. */
+const SUGGESTED: { draft: Draft; summary: string; needs: string }[] = [
+  {
+    draft: { ...EMPTY_DRAFT, name: "notion", type: "http", url: "https://mcp.notion.com/mcp" },
+    summary: "Search, read and edit your Notion pages.",
+    needs: "Sign in with Notion after adding.",
+  },
+  {
+    draft: { ...EMPTY_DRAFT, name: "github", type: "http", url: "https://api.githubcopilot.com/mcp/", headers: "Authorization: Bearer YOUR_GITHUB_TOKEN" },
+    summary: "Issues, pull requests and code on GitHub.",
+    needs: "A GitHub personal access token in place of YOUR_GITHUB_TOKEN.",
+  },
+  {
+    draft: { ...EMPTY_DRAFT, name: "fetch", command: "uvx", args: "mcp-server-fetch" },
+    summary: "Read any web page as text, without automating a browser.",
+    needs: "uv installed (docs.astral.sh/uv).",
+  },
+  {
+    draft: { ...EMPTY_DRAFT, name: "time", command: "uvx", args: "mcp-server-time" },
+    summary: "Current time and conversions between time zones.",
+    needs: "uv installed (docs.astral.sh/uv).",
+  },
+  {
+    draft: { ...EMPTY_DRAFT, name: "git", command: "uvx", args: "mcp-server-git" },
+    summary: "Read history, diffs and branches of git repositories.",
+    needs: "uv installed (docs.astral.sh/uv).",
+  },
+];
+
 function toDraft(server: McpServer): Draft {
   const config = server.config;
   return {
@@ -69,13 +98,14 @@ function toConfig(draft: Draft): { config?: McpServerConfig; error?: string } {
   return { config: { type: draft.type, url: draft.url.trim(), headers: headers.pairs } };
 }
 
-function ServerForm({ initial, onSaved, onCancel }: Readonly<{
+function ServerForm({ initial, start, onSaved, onCancel }: Readonly<{
   initial: McpServer | null;
+  start?: Draft;
   onSaved: (server: McpServer) => void;
   onCancel: () => void;
 }>) {
   const id = useId();
-  const [draft, setDraft] = useState<Draft>(initial ? toDraft(initial) : EMPTY_DRAFT);
+  const [draft, setDraft] = useState<Draft>(initial ? toDraft(initial) : start ?? EMPTY_DRAFT);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const set = (patch: Partial<Draft>) => setDraft((current) => ({ ...current, ...patch }));
@@ -216,6 +246,11 @@ function ServerRow({ server, onChanged, onEdit }: Readonly<{ server: McpServer; 
           </ul>
         </details>
       )}
+      {(server.prompts?.length ?? 0) > 0 && (
+        <p className="field-hint">
+          Commands: {server.prompts?.map((prompt) => `/mcp__${server.name.replace(/[^A-Za-z0-9_-]/g, "_")}__${prompt.name.replace(/[^A-Za-z0-9_-]/g, "_")}`).join(", ")}
+        </p>
+      )}
       <div className="extension-actions">
         <label className="inline-toggle">
           <input type="checkbox" checked={enabled} disabled={busy} aria-label={`Use ${server.name}`} onChange={(event) => toggle(event.target.checked)} />
@@ -243,6 +278,7 @@ export function McpServersTab() {
   const [loadError, setLoadError] = useState("");
   const [filter, setFilter] = useState("");
   const [editing, setEditing] = useState<McpServer | "new" | null>(null);
+  const [start, setStart] = useState<Draft | undefined>(undefined);
 
   const load = useCallback(async () => {
     try {
@@ -295,12 +331,13 @@ export function McpServersTab() {
       <div className="extension-toolbar">
         <label className="visually-hidden" htmlFor="mcp-filter">Filter servers</label>
         <input id="mcp-filter" type="search" placeholder="Filter servers" value={filter} onChange={(event) => setFilter(event.target.value)} />
-        {editing === null && <button type="button" className="primary-button" onClick={() => setEditing("new")}>Add server</button>}
+        {editing === null && <button type="button" className="primary-button" onClick={() => { setStart(undefined); setEditing("new"); }}>Add server</button>}
       </div>
       {editing !== null && (
         <ServerForm
           key={editing === "new" ? "new" : editing.name}
           initial={editing === "new" ? null : editing}
+          start={start}
           onCancel={() => setEditing(null)}
           onSaved={() => {
             setEditing(null);
@@ -309,6 +346,24 @@ export function McpServersTab() {
         />
       )}
       {list}
+      {editing === null && servers && (
+        <section className="suggested-servers" aria-labelledby="suggested-title">
+          <h2 id="suggested-title" className="field-label">Suggested servers</h2>
+          <ul className="extension-list">
+            {SUGGESTED.filter((item) => !servers.some((server) => server.name === item.draft.name)).map((item) => (
+              <li key={item.draft.name} className="extension-card">
+                <div>
+                  <h3>{item.draft.name}</h3>
+                  <p className="field-hint">{item.summary} {item.needs}</p>
+                </div>
+                <button type="button" className="secondary-button" aria-label={`Set up ${item.draft.name}`} onClick={() => { setStart(item.draft); setEditing("new"); }}>
+                  Set up
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
     </div>
   );
 }

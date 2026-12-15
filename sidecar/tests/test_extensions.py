@@ -42,7 +42,7 @@ def make_marketplace(root: Path, name: str = "team-tools", plugin_source: str = 
         "command": sys.executable, "args": ["${CLAUDE_PLUGIN_ROOT}/server.py"]}}}), encoding="utf-8")
     (plugin / "server.py").write_text(Path(ECHO_SERVER).read_text(encoding="utf-8"), encoding="utf-8")
     (plugin / "commands").mkdir()
-    (plugin / "commands" / "go.md").write_text("go", encoding="utf-8")
+    (plugin / "commands" / "go.md").write_text("---\ndescription: Tidy a note\nargument-hint: <note>\n---\nTidy this note: $ARGUMENTS", encoding="utf-8")
     return root
 
 
@@ -116,7 +116,8 @@ class PluginTests(PrivateHome, unittest.TestCase):
         plugins.install("notes@team-tools", confirmed=True)
         [installed] = plugins.installed()
         self.assertTrue(installed["enabled"])
-        self.assertEqual(installed["unsupported"], ["Commands"])
+        self.assertEqual(installed["unsupported"], [])
+        self.assertEqual([c["name"] for c in installed["commands"]], ["go"])
         self.assertEqual([s["name"] for s in installed["skills"]], ["tidy"])
 
         servers = plugins.plugin_servers()
@@ -224,6 +225,15 @@ class McpManagerTests(PrivateHome, unittest.TestCase):
             self.assertTrue(registry.get_skill("mcp__echo__shout").needs_approval())
             result = await registry.execute_skill("mcp__echo__echo", text="hi")
             self.assertEqual(result.data["text"], "echo: hi")
+
+            # Resources become two read tools; prompts become slash commands.
+            listed = await registry.execute_skill("mcp__echo__list_resources")
+            self.assertEqual([r["uri"] for r in listed.data["resources"]], ["notes://today"])
+            self.assertEqual(registry.get_skill("mcp__echo__read_resource").kind, "read")
+            read = await registry.execute_skill("mcp__echo__read_resource", uri="notes://today")
+            self.assertEqual(read.data["text"], "Buy milk")
+            self.assertEqual(manager.get("echo").prompts[0]["name"], "summarize")
+            self.assertEqual(await manager.get_prompt("echo", "summarize", {"topic": "MCP"}), "Summarize MCP in three bullet points.")
             self.assertIn("FileNotFoundError", manager.get("broken").error)
 
             await manager.sync({"echo": ({"command": sys.executable, "args": [ECHO_SERVER]}, "user")}, {"echo"})
@@ -437,3 +447,31 @@ async def _async_none(*args, **kwargs):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SlashCommandTests(PrivateHome, unittest.TestCase):
+    def test_plugin_commands_and_mcp_prompts_expand(self):
+        from extensions import commands
+
+        root = make_marketplace(Path(self.home.name, "market"))
+        (root / "plugins" / "notes" / "commands" / "go.md").write_text(
+            "---\ndescription: Tidy a note\nargument-hint: <note>\n---\nTidy this note: $ARGUMENTS (first word $1)", encoding="utf-8")
+        plugins.add_marketplace(str(root))
+        plugins.install("notes@team-tools", confirmed=True)
+        listed = {c["name"]: c for c in commands.list_commands()}
+        self.assertEqual(listed["notes:go"]["argument_hint"], "<note>")
+
+        self.assertEqual(asyncio.run(commands.expand("/notes:go buy milk")), "Tidy this note: buy milk (first word buy)")
+        self.assertIsNone(asyncio.run(commands.expand("/unknown thing")))
+        self.assertIsNone(asyncio.run(commands.expand("just a message")))
+
+        class Manager:
+            def snapshot(self):
+                return [{"name": "echo", "prompts": [{"name": "summarize", "description": "", "arguments": [{"name": "topic", "required": True}]}]}]
+
+            async def get_prompt(self, server, prompt, arguments):
+                return f"{server}/{prompt}/{arguments}"
+
+        with patch("extensions.commands.get_mcp_manager", return_value=Manager()):
+            self.assertEqual(asyncio.run(commands.expand("/mcp__echo__summarize the news")), "echo/summarize/{'topic': 'the news'}")
+            self.assertIn("mcp__echo__summarize", [c["name"] for c in commands.list_commands()])

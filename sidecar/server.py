@@ -15,8 +15,13 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from backup import BackupError, create_backup, restore_backup
 from chat_store import derive_title, get_chat_store
+from checkins import get_checkins, run_checkins
+from downloads import get_downloads
+from extensions.config import tesseract_dir
 from extensions import plugins
+from extensions.commands import expand as expand_command, list_commands
 from extensions.config import load_extensions, save_extensions, valid_name, validate_server
 from extensions.mcp import get_mcp_manager
 from auth.chatgpt import CALLBACK_PATH, get_chatgpt_account
@@ -127,6 +132,8 @@ def _voice_skills(settings: Optional[dict] = None):
     tts_skill = get_tts_skill()
     tts_skill.load_settings(settings)
     tts_skill.set_openrouter_client(get_provider_client("openrouter") or OpenRouterClient(""))
+    voice = settings.get("voice", {})
+    get_pipeline().configure(follow_up=voice.get("follow_up", True), barge_in=voice.get("barge_in", True))
     return wake_word_skill, stt_skill, tts_skill
 
 
@@ -207,7 +214,11 @@ async def lifespan(_app: FastAPI):
     await _init_voice(settings)
     _sync_voice_soon()
     await _sync_mcp()
+    background.append(asyncio.create_task(run_checkins(
+        get_skill_registry(), lambda: load_settings().get("checkins", {}).get("enabled", True), _google_connected)))
     yield
+    for task in background:
+        task.cancel()
     await get_mcp_manager().shutdown()
     orchestrator = get_automation_orchestrator()
     if orchestrator.web_active:
@@ -363,6 +374,12 @@ async def _stream_turn(registry, request: MessageRequest, chat: Optional[dict]) 
     if client is None:
         yield _sse({"error": True, "code": "no_api_key", "message": _no_connection_message(model)})
         return
+    try:
+        asked = await expand_command(request.message) or request.message
+    except Exception as exc:  # a broken command must not lose the message
+        logger.exception("Slash command failed")
+        yield _sse({"error": True, "message": f"That command failed: {exc}"})
+        return
     history = []
     if chat is not None:
         store = get_chat_store()
@@ -370,7 +387,7 @@ async def _stream_turn(registry, request: MessageRequest, chat: Optional[dict]) 
         store.add_message(chat["id"], "user", request.message)
         if not chat["title"]:
             store.update_chat(chat["id"], title=derive_title(request.message))
-    conversation = [*_system_message(), *history, {"role": "user", "content": request.message}]
+    conversation = [*_system_message(), *history, {"role": "user", "content": asked}]
 
     recorder = _TurnRecorder()
     try:
@@ -820,6 +837,12 @@ def _plugin_call(action, *args):
         raise HTTPException(status_code=400, detail=str(error))
 
 
+@app.get("/commands")
+def get_commands():
+    """Slash commands for the chat box: plugin commands and MCP prompts."""
+    return {"commands": list_commands()}
+
+
 @app.get("/plugins")
 def list_plugins():
     return {"installed": plugins.installed()}
@@ -900,6 +923,77 @@ APPROVAL_ENDED = "This request has already ended."
 
 class ApprovalAnswer(BaseModel):
     decision: Literal["allow", "always", "deny"]
+
+
+@app.get("/checkins")
+def list_checkins(after: int = 0):
+    """Notices newer than `after`: calendar changes, meetings about to start and mail that's waiting."""
+    return {"notices": get_checkins().since(after)}
+
+
+@app.get("/downloads")
+async def list_downloads():
+    """Voice models and the automation browser: whether each is here, and progress while it downloads."""
+    return {"downloads": await get_downloads().refresh()}
+
+
+@app.post("/downloads/{item_id}", responses={404: {"description": "No such download"}})
+async def start_download(item_id: str):
+    if item_id not in get_downloads().items:
+        raise HTTPException(status_code=404, detail="No such download.")
+    return get_downloads().start(item_id)
+
+
+LOG_TAIL_BYTES = 200_000
+
+
+def _log_files() -> dict[str, Path]:
+    folder = Path(tesseract_dir()) / "logs"
+    return {file.name: file for file in sorted(folder.glob("*.log"))} if folder.is_dir() else {}
+
+
+@app.get("/logs")
+def list_logs():
+    """The sidecar's log and each MCP server's, newest change first."""
+    files = sorted(_log_files().values(), key=lambda file: file.stat().st_mtime, reverse=True)
+    return {"folder": str(Path(tesseract_dir()) / "logs"),
+            "logs": [{"name": f.name, "size": f.stat().st_size, "modified": f.stat().st_mtime} for f in files]}
+
+
+@app.get("/logs/{name}", responses={404: {"description": "No such log"}})
+def read_log(name: str):
+    """The end of one log: names come from the listing, never a path."""
+    file = _log_files().get(name)
+    if file is None:
+        raise HTTPException(status_code=404, detail="No such log.")
+    with open(file, "rb") as handle:
+        handle.seek(max(0, file.stat().st_size - LOG_TAIL_BYTES))
+        text = handle.read().decode("utf-8", errors="replace")
+    return {"name": name, "text": text, "truncated": file.stat().st_size > LOG_TAIL_BYTES}
+
+
+class BackupBody(BaseModel):
+    path: str = Field(min_length=1)
+    password: str
+
+
+@app.post("/backup", responses={400: {"description": "Not backed up"}})
+async def make_backup(body: BackupBody):
+    try:
+        return await asyncio.to_thread(create_backup, body.path, body.password)
+    except (BackupError, OSError, SecretStoreError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/restore", responses={400: {"description": "Not restored"}})
+async def restore_from_backup(body: BackupBody):
+    try:
+        result = await asyncio.to_thread(restore_backup, body.path, body.password)
+    except (BackupError, OSError, SecretStoreError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    reset_provider_clients()
+    await _sync_mcp()
+    return result
 
 
 @app.post("/chat/approvals/{approval_id}", responses={404: {"description": APPROVAL_ENDED}})

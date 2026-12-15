@@ -21,5 +21,17 @@ def shout(text: str) -> str:
     return text.upper()
 
 
+@server.prompt()
+def summarize(topic: str) -> str:
+    """Ask for a short summary of a topic."""
+    return f"Summarize {topic} in three bullet points."
+
+
+@server.resource("notes://today")
+def today() -> str:
+    """Today's notes."""
+    return "Buy milk"
+
+
 if __name__ == "__main__":
     server.run("stdio")

@@ -26,7 +26,7 @@ GIT_TIMEOUT_SECONDS = 180
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 GITHUB_REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 DESCRIPTION_LIMIT = 300
-UNSUPPORTED = {"commands": "Commands", "agents": "Agents", "hooks": "Hooks", "outputStyles": "Output styles", "lspServers": "LSP servers"}
+UNSUPPORTED = {"agents": "Agents", "hooks": "Hooks", "outputStyles": "Output styles", "lspServers": "LSP servers"}
 
 
 class PluginError(Exception):
@@ -333,6 +333,24 @@ def _skills(folder: Path, manifest: dict) -> list[dict]:
     return found
 
 
+def _commands(folder: Path, manifest: dict) -> list[dict]:
+    """Slash commands: commands/*.md (and any extra folders the manifest lists), named after the file."""
+    roots = manifest.get("commands")
+    roots = [roots] if isinstance(roots, str) else roots if isinstance(roots, list) else []
+    found = []
+    for relative in ["commands", *roots]:
+        base = folder / relative
+        if not _inside(folder, base) or not base.is_dir():
+            continue
+        for command_file in sorted(base.glob("*.md")):
+            if command_file.is_symlink() or any(c["name"] == command_file.stem for c in found):
+                continue
+            fields = _front_matter(command_file.read_text(encoding="utf-8", errors="replace"))
+            found.append({"name": command_file.stem, "description": fields.get("description", "")[:DESCRIPTION_LIMIT],
+                          "argument_hint": fields.get("argument-hint", ""), "path": str(command_file)})
+    return found
+
+
 def _unsupported(folder: Path, manifest: dict) -> list[str]:
     present = []
     for key, label in UNSUPPORTED.items():
@@ -349,6 +367,7 @@ def inspect_folder(folder: Path) -> dict:
         "description": str(manifest.get("description") or "")[:DESCRIPTION_LIMIT],
         "version": manifest.get("version"),
         "skills": [{"name": s["name"], "description": s["description"]} for s in _skills(folder, manifest)],
+        "commands": [{"name": c["name"], "description": c["description"]} for c in _commands(folder, manifest)],
         "mcp_servers": [{"name": name, **_command(config)} for name, config in servers.items()],
         "unsupported": _unsupported(folder, manifest),
     }
@@ -479,3 +498,16 @@ def plugin_skills() -> list[dict]:
         for skill in _skills(folder, manifest):
             skills.append({**skill, "name": f"{folder.name}:{skill['name']}", "plugin": plugin_id})
     return skills
+
+
+def plugin_commands() -> list[dict]:
+    """Slash commands of enabled plugins, named <plugin>:<command>, with the path of their file."""
+    commands = []
+    for plugin_id, folder in _enabled_folders():
+        try:
+            manifest = _manifest(folder)
+        except PluginError:
+            continue
+        for command in _commands(folder, manifest):
+            commands.append({**command, "name": f"{folder.name}:{command['name']}", "plugin": plugin_id})
+    return commands

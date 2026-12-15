@@ -1,7 +1,7 @@
 // Hash routes: #/chat/<id>, #/chat/new, #/settings/<section>, #/settings/about/<terms|privacy>,
 // #/extensions/mcp and #/extensions/plugins/<installed|marketplaces>.
 
-export const SETTINGS_SECTIONS = ["profile", "appearance", "models", "memory", "permissions", "google", "voice", "automation", "startup", "about"] as const;
+export const SETTINGS_SECTIONS = ["profile", "appearance", "models", "memory", "permissions", "google", "voice", "automation", "startup", "backup", "logs", "about"] as const;
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
 export type LegalKind = "terms" | "privacy";
 export type ExtensionsTab = "mcp" | "installed" | "marketplaces";

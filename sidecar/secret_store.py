@@ -139,3 +139,14 @@ def migrate_plaintext_secrets() -> None:
         changed = True
     if changed:
         save_settings(settings)
+
+
+def all_secrets() -> dict:
+    """Every secret, for a backup; raises rather than looking empty."""
+    return _load_for_write()
+
+
+def replace_secrets(secrets: dict) -> None:
+    """Swap the whole vault for a restored one."""
+    with _lock:
+        _save(secrets)

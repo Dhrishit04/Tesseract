@@ -1,11 +1,11 @@
 import { AnimatePresence, motion } from "motion/react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { CheckInNotices } from "./components/CheckInNotices";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { ExtensionsShell } from "./components/extensions/ExtensionsShell";
 import { LaunchSequence } from "./components/LaunchSequence";
 import { Onboarding, readyToGreet } from "./components/Onboarding";
-import { SettingsShell } from "./components/settings/SettingsShell";
 import { Sidebar } from "./components/Sidebar";
+import { UpdateNotice } from "./components/UpdateNotice";
 import { ViewFrame } from "./components/ViewFrame";
 import { Workspace } from "./components/Workspace";
 import { useChat } from "./hooks/useChat";
@@ -15,6 +15,10 @@ import { calmVariants, useReducedMotionPreference, viewVariants } from "./lib/mo
 import { Route, parseRoute } from "./lib/route";
 import { useTheme } from "./lib/theme";
 import { isTauri } from "./lib/sidecar";
+
+// Settings and Extensions load on first open, so the chat starts sooner.
+const SettingsShell = lazy(() => import("./components/settings/SettingsShell").then((m) => ({ default: m.SettingsShell })));
+const ExtensionsShell = lazy(() => import("./components/extensions/ExtensionsShell").then((m) => ({ default: m.ExtensionsShell })));
 
 const NARROW_QUERY = "(max-width: 760px)";
 // Set once Tesseract has greeted in this app run, so a webview reload doesn't greet again.
@@ -160,10 +164,13 @@ function App() {
       {sidebarOpen && <button type="button" className="sidebar-scrim" aria-label="Close sidebar" onClick={() => setSidebarOpen(false)} />}
 
       <main id="main" className="main" tabIndex={-1}>
+        <UpdateNotice />
+        <CheckInNotices online={sidecar.state === "online"} />
         <AnimatePresence mode="wait" initial={false}>
           <motion.div key={viewKey} className="view" variants={variants} initial="initial" animate="animate" exit="exit">
             <ViewFrame>
             <ErrorBoundary>
+            <Suspense fallback={null}>
               {route.view === "chat" && (
                 <Workspace
                   chat={chat}
@@ -185,6 +192,7 @@ function App() {
                   onThemeChange={theme.setPreference}
                 />
               )}
+            </Suspense>
             </ErrorBoundary>
             </ViewFrame>
           </motion.div>

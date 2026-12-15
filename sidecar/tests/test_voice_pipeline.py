@@ -155,6 +155,80 @@ class VoicePipelineTests(unittest.TestCase):
         self.assertIn("pip install", result.error)
 
 
+class QueuedSTT(FakeSTT):
+    """Hears each queued sentence in turn, then silence."""
+
+    def __init__(self, log, texts):
+        super().__init__(log, "")
+        self.texts = list(texts)
+
+    async def stop_recording(self):
+        self.log.append("transcribe")
+        return SkillResult.success({"text": self.texts.pop(0) if self.texts else ""})
+
+
+class SlowTTS(FakeTTS):
+    """Speaks until stopped, as a long answer would."""
+
+    def __init__(self, log):
+        super().__init__(log)
+        self.stopped = asyncio.Event()
+
+    async def speak(self, text):
+        self.log.append("speak")
+        self.spoken.append(text)
+        await self.stopped.wait()
+        return SkillResult.success({})
+
+    async def stop(self):
+        self.log.append("stop_speaking")
+        self.stopped.set()
+        return SkillResult.success({})
+
+
+@patch.object(pipeline_module, "VOICE_DEPS_AVAILABLE", True)
+class ConversationTests(unittest.TestCase):
+    def test_follow_up_keeps_talking_without_the_wake_word_until_silence(self):
+        async def scenario():
+            pipeline, log, wake, tts, _ = build_pipeline()
+            stt = QueuedSTT(log, ["what's the weather", "and tomorrow?"])
+            pipeline.set_components(wake, stt, tts)
+            pipeline.configure(follow_up=True, barge_in=False)
+            await pipeline._conversation_turn()
+            return log, tts
+
+        log, tts = asyncio.run(scenario())
+        self.assertEqual(tts.spoken, ["answer to what's the weather", "answer to and tomorrow?"])
+        self.assertEqual(log.count("record"), 3)  # the third listen hears nothing and ends the conversation
+
+    def test_saying_the_wake_word_while_it_speaks_cuts_in(self):
+        async def scenario():
+            pipeline, log, wake, _, _ = build_pipeline()
+            tts = SlowTTS(log)
+            stt = QueuedSTT(log, ["read my email", "stop, just the first one"])
+            pipeline.set_components(wake, stt, tts)
+            pipeline.configure(follow_up=False, barge_in=True)
+            turn = asyncio.create_task(pipeline._conversation_turn())
+            for _ in range(100):
+                if tts.spoken:
+                    break
+                await asyncio.sleep(0.01)
+            # The detector calls back from its audio thread mid-sentence.
+            threading.Thread(target=wake.detector.on_detected, args=("jarvis",)).start()
+            for _ in range(100):
+                if len(tts.spoken) == 2:
+                    tts.stopped.set()
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.wait_for(turn, 5)
+            return log, tts
+
+        log, tts = asyncio.run(scenario())
+        self.assertEqual(tts.spoken, ["answer to read my email", "answer to stop, just the first one"])
+        self.assertIn("stop_speaking", log)
+        self.assertEqual(log[-1], "stop_listen")  # no wake-word session left running
+
+
 class SyncWithSettingsTests(unittest.TestCase):
     def sync(self, voice, running=False, processing=False, rebuild=False, start=None):
         import server

@@ -1,3 +1,4 @@
+import { DownloadCard } from "../DownloadCard";
 import { useEffect, useState } from "react";
 import type { AutomationSettings, ProfileSettings, Settings, VoiceSettings } from "../../services/settings";
 import { getVoiceStatus, listMicrophones, type VoiceStatus } from "../../services/voice";
@@ -39,6 +40,14 @@ export function ProfileSection({ settings, update }: Readonly<FormSectionProps>)
         hint="Optional. Anything you'd like Tesseract to keep in mind, like your job, your studies or how you like answers."
         onChange={(about) => setProfile({ about })}
       />
+      <Toggle
+        label="Speak up when my day changes"
+        checked={settings.checkins.enabled}
+        onChange={(enabled) => update({ checkins: { enabled } })}
+      />
+      <p className="field-hint">
+        With Google connected, Tesseract tells you when a meeting moves or is cancelled, shortly before one starts, and when important mail has waited over a day. It only reads; nothing is sent anywhere.
+      </p>
     </SettingsSection>
   );
 }
@@ -82,6 +91,7 @@ export function VoiceSection({ settings, update }: Readonly<FormSectionProps>) {
       title="Voice"
       description="Talk to Tesseract and hear answers aloud. Speech runs on this computer, and models download the first time they're used."
     >
+      <DownloadCard id="voice" />
       {status?.deps_available === false && (
         <p className="field-hint" role="status">
           Voice packages aren't installed. In the sidecar folder, run <code>uv pip install -e ".[voice]"</code>, then restart Tesseract.
@@ -120,6 +130,16 @@ export function VoiceSection({ settings, update }: Readonly<FormSectionProps>) {
                   <output htmlFor="wake-sensitivity">{(voice.wake_word_sensitivity ?? 0.5).toFixed(1)}</output>
                 </div>
               </div>
+              <Toggle
+                label="Keep listening after answering"
+                checked={voice.follow_up}
+                onChange={(follow_up) => setVoice({ follow_up })}
+              />
+              <Toggle
+                label="Stop talking when I say the wake word"
+                checked={voice.barge_in}
+                onChange={(barge_in) => setVoice({ barge_in })}
+              />
             </>
           )}
           <SelectField
@@ -166,6 +186,7 @@ export function AutomationSection({ settings, update, errors }: Readonly<FormSec
       title="Automation"
       description="Let Tesseract operate a browser, desktop apps and Office files on your behalf. Off by default. When on, the model can click and type on this computer."
     >
+      {automation.automation_enabled && <DownloadCard id="browser" />}
       <Toggle label="Allow automation" checked={automation.automation_enabled} onChange={(automation_enabled) => setAutomation({ automation_enabled })} />
       {automation.automation_enabled && (
         <>

@@ -24,12 +24,12 @@ class MemorySearchSkill(BlockingSkill):
     def parameters(self) -> dict[str, Any]:
         return {
             "type": "object",
-            "properties": {"query": {"type": "string", "description": "Words the memory must contain"}},
+            "properties": {"query": {"type": "string", "description": "Words to look for; best matches come first"}},
         }
 
     def run(self, **kwargs: Any) -> SkillResult:
         store = get_chat_store()
-        memories = store.list_memories(str(kwargs.get("query") or ""), limit=SEARCH_LIMIT)
+        memories = store.search_memories(str(kwargs.get("query") or ""), limit=SEARCH_LIMIT)
         store.touch_memories([memory["id"] for memory in memories])
         return SkillResult.success({"memories": [{"text": m["text"], "created_at": m["created_at"]} for m in memories]})
 
