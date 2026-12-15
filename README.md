@@ -234,7 +234,7 @@ Installers are written to `src-tauri/target/release/bundle/`. CI (`.github/workf
 
 The macOS build is for Apple silicon.
 
-**Backup.** **Settings > Backup** saves chats, memories, settings, extensions and accounts to one `.zip`. API keys and sign-ins inside it are encrypted with a password you choose, so the backup restores on another computer. Voice models and logs are left out. **Settings > Logs** shows the sidecar's log (`~/.tesseract/logs/sidecar.log`) and each MCP server's.
+**Backup.** **Settings > Backup** saves chats, memories, settings, extensions and accounts to one `.tbak` file, encrypted whole with a password you choose, so the backup restores on another computer and is unreadable without it. Voice models and logs are left out. **Settings > Logs** shows the sidecar's log (`~/.tesseract/logs/sidecar.log`) and each MCP server's.
 
 <img src="assets/readme/divider.svg" alt="" width="100%">
 
