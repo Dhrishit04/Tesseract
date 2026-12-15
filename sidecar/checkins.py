@@ -51,7 +51,7 @@ def _sender(raw: str) -> str:
 class CheckIns:
     def __init__(self):
         self.notices: list[dict] = []
-        self._next_id = 1
+        self._next_id = time.time_ns() // 1_000_000  # milliseconds: ids keep rising across restarts, so the app misses none
         state = self._load()
         self.events: dict | None = state.get("events")  # None until the first look, so nothing "moved" at startup
         self.reminded: list[str] = state.get("reminded", [])
@@ -149,7 +149,7 @@ async def run_checkins(registry, enabled, connected) -> None:
     """The background loop; `enabled` and `connected` are read each round so Settings apply without a restart."""
     while True:
         try:
-            if enabled() and connected():
+            if enabled() and await asyncio.to_thread(connected):  # may refresh the Google token over the network
                 await get_checkins().check(registry)
         except Exception:
             logger.exception("Check-in failed")

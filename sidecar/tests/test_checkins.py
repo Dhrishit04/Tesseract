@@ -63,6 +63,30 @@ class CheckInTests(PrivateHome, unittest.IsolatedAsyncioTestCase):
         checkins.on_calendar([], NOW + timedelta(minutes=30))
         self.assertFalse(any("cancelled" in n["text"] for n in checkins.since(0)))
 
+    async def test_notice_ids_keep_rising_after_a_restart(self):
+        import asyncio
+
+        before = CheckIns()
+        before.on_mail([{"id": "m1", "subject": "Old"}])
+        seen = before.since(0)[-1]["id"]  # what the app last saw before the sidecar restarted
+        await asyncio.sleep(0.05)  # a restart takes far longer; Windows clocks tick every ~15 ms
+        after = CheckIns()
+        after.on_mail([{"id": "m2", "subject": "New"}])
+        self.assertEqual([n["text"] for n in after.since(seen)], ["Someone’s email “New” has been waiting over a day."])
+
+    async def test_the_google_check_runs_off_the_event_loop(self):
+        import asyncio
+        import threading
+
+        from checkins import run_checkins
+
+        threads = []
+        loop = asyncio.create_task(run_checkins(None, lambda: True, lambda: threads.append(threading.current_thread())))
+        await asyncio.sleep(0.1)
+        loop.cancel()
+        self.assertTrue(threads)
+        self.assertIsNot(threads[0], threading.current_thread())  # a slow token refresh can't freeze chat or voice
+
 
 def checkins_clock(minutes):
     return (NOW + timedelta(minutes=minutes)).astimezone().strftime("%H:%M")

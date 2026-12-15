@@ -7,9 +7,9 @@ type Status = { kind: "idle" | "busy" | "done" | "error"; text?: string };
 
 async function choosePath(saving: boolean): Promise<string | null> {
   const dialog = await import("@tauri-apps/plugin-dialog");
-  const filters = [{ name: "Tesseract backup", extensions: ["zip"] }];
+  const filters = [{ name: "Tesseract backup", extensions: ["tbak"] }];
   const picked = saving
-    ? await dialog.save({ defaultPath: `tesseract-backup-${new Date().toISOString().slice(0, 10)}.zip`, filters })
+    ? await dialog.save({ defaultPath: `tesseract-backup-${new Date().toISOString().slice(0, 10)}.tbak`, filters })
     : await dialog.open({ multiple: false, filters });
   return typeof picked === "string" ? picked : null;
 }
@@ -50,7 +50,7 @@ export function BackupSection() {
       description="Save your chats, memories, settings, extensions and signed-in accounts to one file, and bring them back here or on a new computer. Voice models download again."
     >
       <form onSubmit={submitBackup}>
-        <TextField label="Backup file" value={path} onChange={setPath} placeholder="C:\Users\you\Documents\tesseract-backup.zip" />
+        <TextField label="Backup file" value={path} onChange={setPath} placeholder="C:\Users\you\Documents\tesseract-backup.tbak" />
         {isTauri() && (
           <div className="button-row">
             <button type="button" className="quiet-button" onClick={() => void pick(true)}>Choose where to save</button>
@@ -63,7 +63,7 @@ export function BackupSection() {
           onChange={setPassword}
           secret
           autoComplete="new-password"
-          hint="At least 8 characters. It locks your API keys and sign-ins inside the file; without it the backup can't be restored."
+          hint="At least 8 characters. It locks the whole file, chats and keys alike; without it the backup can't be restored."
         />
         <div className="button-row">
           <button type="submit" className="primary-button" disabled={!ready}>Back up</button>

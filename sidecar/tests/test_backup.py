@@ -1,11 +1,13 @@
 """Backup and restore of ~/.tesseract, including the vault's secrets."""
 
+import io
 import json
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 
+import backup
 import chat_store
 from backup import BackupError, create_backup, restore_backup
 from secret_store import get_secret, set_secret
@@ -17,7 +19,7 @@ class BackupTests(PrivateHome, unittest.TestCase):
         super().setUp()
         chat_store._store = None
         self.out = tempfile.TemporaryDirectory()
-        self.file = str(Path(self.out.name, "tesseract-backup.zip"))
+        self.file = str(Path(self.out.name, "tesseract-backup.tbak"))
         self.data = Path(self.home.name, ".tesseract")
 
     def tearDown(self):
@@ -25,6 +27,10 @@ class BackupTests(PrivateHome, unittest.TestCase):
         chat_store._store = None
         self.out.cleanup()
         super().tearDown()
+
+    def members(self) -> list[str]:
+        sealed = Path(self.file).read_bytes()[len(backup.MAGIC) + 1:]
+        return zipfile.ZipFile(io.BytesIO(backup._open(sealed, "correct horse"))).namelist()
 
     def test_round_trip_to_a_new_computer(self):
         import keyring
@@ -37,8 +43,10 @@ class BackupTests(PrivateHome, unittest.TestCase):
         (self.data / "models").mkdir()
         (self.data / "models" / "big.bin").write_bytes(b"x")
         create_backup(self.file, "correct horse")
-        self.assertNotIn("models/big.bin", "".join(zipfile.ZipFile(self.file).namelist()))
-        self.assertNotIn(b"sk-or-1", Path(self.file).read_bytes())
+        self.assertNotIn("files/models/big.bin", self.members())
+        sealed = Path(self.file).read_bytes()
+        for private in (b"sk-or-1", b"Trip plans", b"Sam", b"settings.json"):
+            self.assertNotIn(private, sealed)  # the whole file is sealed, not only the keys
 
         # A new computer: empty folder, empty credential store.
         store.close()
@@ -66,16 +74,14 @@ class BackupTests(PrivateHome, unittest.TestCase):
 
     def test_paths_outside_the_folder_are_refused(self):
         chat_store.get_chat_store()
-        create_backup(self.file, "correct horse")
-        with zipfile.ZipFile(self.file, "a") as archive:
+        buffer = io.BytesIO()  # a crafted backup that knows the password
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("vault.json", "{}")
             archive.writestr("files/../../evil.txt", "x")
+        Path(self.file).write_bytes(backup.MAGIC + bytes([backup.FORMAT]) + backup._seal(buffer.getvalue(), "correct horse"))
         with self.assertRaises(BackupError):
             restore_backup(self.file, "correct horse")
         self.assertFalse(Path(self.home.name, "evil.txt").exists())
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class LogEndpointTests(PrivateHome, unittest.TestCase):
@@ -93,3 +99,7 @@ class LogEndpointTests(PrivateHome, unittest.TestCase):
         self.assertEqual(client.get("/logs/sidecar.log").json()["text"], "started\n")
         self.assertEqual(client.get("/logs/settings.json").status_code, 404)
         self.assertEqual(client.get("/logs/..%2Fsettings.json").status_code, 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,9 +1,12 @@
 """Back up ~/.tesseract to one password-protected file, and restore it on this or another computer.
 
-The vault's key lives in this computer's credential store, so secrets.enc is useless elsewhere:
-a backup carries the secrets re-encrypted with the user's password instead.
+The whole file is one zip sealed with the user's password: chats and memories are as private as
+the keys, and a sealed file can't be changed without the password. The vault's key lives in this
+computer's credential store, so secrets.enc is useless elsewhere; the backup carries the secrets
+as vault.json inside the sealed zip instead.
 """
 
+import io
 import json
 import os
 import sqlite3
@@ -18,7 +21,8 @@ from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from chat_store import get_chat_store
 from secret_store import all_secrets, replace_secrets
 
-FORMAT = 1
+MAGIC = b"TESSERACT-BACKUP"
+FORMAT = 2  # 1 was an open zip with only the secrets sealed
 MIN_PASSWORD = 8
 # Large or rebuilt on demand: voice models download again, logs are this computer's.
 SKIPPED = {"models", "logs", "secrets.enc", "tesseract.db", "tesseract.db-wal", "tesseract.db-shm"}
@@ -57,37 +61,39 @@ def create_backup(path: str, password: str) -> dict:
     if home in target.resolve().parents:
         raise BackupError("Save the backup outside the .tesseract folder.")
     store = get_chat_store()
+    # shortcut: the zip is built in memory before sealing; fine for chats and settings, stream it if backups reach gigabytes.
+    buffer = io.BytesIO()
     with tempfile.TemporaryDirectory() as scratch:
         db_copy = Path(scratch, "tesseract.db")
         with store._lock, sqlite3.connect(db_copy) as copy:
             store._conn.backup(copy)  # a consistent snapshot even while chats are being written
         copy.close()
         files = 0
-        with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("manifest.json", json.dumps({"format": FORMAT}))
-            archive.writestr("vault.bin", _seal(json.dumps(all_secrets()).encode(), password))
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("vault.json", json.dumps(all_secrets()))
             archive.write(db_copy, "files/tesseract.db")
             for file in sorted(home.rglob("*")):
                 relative = file.relative_to(home)
                 if file.is_file() and not file.is_symlink() and relative.parts[0] not in SKIPPED:
                     archive.write(file, f"files/{relative.as_posix()}")
                     files += 1
+    target.write_bytes(MAGIC + bytes([FORMAT]) + _seal(buffer.getvalue(), password))
     return {"path": str(target), "files": files + 1}
 
 
 def restore_backup(path: str, password: str) -> dict:
     """Checks the password before touching anything, then replaces the data with the backup's."""
     try:
-        archive = zipfile.ZipFile(Path(path).expanduser())
-    except (OSError, zipfile.BadZipFile):
+        sealed = Path(path).expanduser().read_bytes()
+    except OSError:
         raise BackupError("That file isn't a Tesseract backup.") from None
-    with archive:
+    if not sealed.startswith(MAGIC):
+        raise BackupError("That file isn't a Tesseract backup.")
+    if sealed[len(MAGIC):len(MAGIC) + 1] != bytes([FORMAT]):
+        raise BackupError("This backup was made by a different version of Tesseract.")
+    with zipfile.ZipFile(io.BytesIO(_open(sealed[len(MAGIC) + 1:], password))) as archive:
         names = archive.namelist()
-        if "manifest.json" not in names or "vault.bin" not in names:
-            raise BackupError("That file isn't a Tesseract backup.")
-        if json.loads(archive.read("manifest.json")).get("format") != FORMAT:
-            raise BackupError("This backup was made by a newer Tesseract.")
-        secrets = json.loads(_open(archive.read("vault.bin"), password))
+        secrets = json.loads(archive.read("vault.json"))
         home = _home().resolve()
         members = []
         for name in names:
