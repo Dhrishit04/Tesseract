@@ -1,5 +1,6 @@
 """WhatsApp reading: the parts that don't need the real app."""
 
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -50,10 +51,11 @@ class WhatsAppTests(unittest.TestCase):
              self.assertRaises(whatsapp.WhatsAppError):
             whatsapp.read_chat(name)
         typed = box.type_keys.call_args_list[-1].args[0]
-        try:
-            from pywinauto.keyboard import KeyAction, parse_keys
-        except ImportError:
-            self.skipTest("pywinauto is Windows-only")
+        self.assertEqual(typed, "Mom{~}hi{{}ENTER{}}{^}a{%}{(}x{)}{+}{[}y{]}")
+        if sys.platform != "win32":
+            return  # pywinauto's key reader needs a Windows desktop (on Linux it opens an X display)
+        from pywinauto.keyboard import KeyAction, parse_keys
+
         keys = parse_keys(typed, with_spaces=True)
         self.assertTrue(all(type(key) is KeyAction for key in keys))
         self.assertEqual("".join(key.key for key in keys), name)
