@@ -36,3 +36,24 @@ class WhatsAppTests(unittest.TestCase):
              patch("skills.whatsapp.read_chat", side_effect=whatsapp.WhatsAppError("No WhatsApp chat matches 'x'.")):
             result = WhatsAppReadChatSkill().run(chat="x")
         self.assertEqual(result.error, "No WhatsApp chat matches 'x'.")
+
+    def test_a_chat_name_is_typed_as_text_never_as_keys(self):
+        from unittest.mock import MagicMock
+
+        box = MagicMock()
+        window = MagicMock()
+        window.descendants.return_value = [box]
+        grid = SimpleNamespace(children=lambda: [])
+        name = "Mom~hi{ENTER}^a%(x)+[y]"  # unescaped, ~ and {ENTER} would press Enter and could send a message
+        with patch.object(whatsapp, "_window", return_value=window), \
+             patch.object(whatsapp, "_until", side_effect=[grid, []]), \
+             self.assertRaises(whatsapp.WhatsAppError):
+            whatsapp.read_chat(name)
+        typed = box.type_keys.call_args_list[-1].args[0]
+        try:
+            from pywinauto.keyboard import KeyAction, parse_keys
+        except ImportError:
+            self.skipTest("pywinauto is Windows-only")
+        keys = parse_keys(typed, with_spaces=True)
+        self.assertTrue(all(type(key) is KeyAction for key in keys))
+        self.assertEqual("".join(key.key for key in keys), name)
