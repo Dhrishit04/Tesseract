@@ -9,7 +9,7 @@ from mcp.types import ToolAnnotations
 server = MCPServer("echo")
 
 
-@server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 def echo(text: str) -> str:
     """Repeat the text back."""
     return f"echo: {text}"

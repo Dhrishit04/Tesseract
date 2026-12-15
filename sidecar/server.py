@@ -258,8 +258,7 @@ class HealthResponse(BaseModel):
 class MessageRequest(BaseModel):
     message: str
     model: str = DEFAULT_MODEL
-    history: list[dict] = []
-    chat_id: Optional[str] = None
+    chat_id: Optional[str] = None  # without one, the model sees only this message; history comes from the saved chat
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -381,14 +380,14 @@ async def _stream_turn(registry, request: MessageRequest, chat: Optional[dict]) 
         logger.exception("Slash command failed")
         yield _sse({"error": True, "message": f"That command failed: {exc}"})
         return
-    conversation = [*_system_message(), *request.history, {"role": "user", "content": asked}]
+    history = []
     if chat is not None:
         store = get_chat_store()
         history = store.history(chat["id"])[-HISTORY_LIMIT:]
-        conversation = [*_system_message(), *history, {"role": "user", "content": asked}]
         store.add_message(chat["id"], "user", request.message)
         if not chat["title"]:
             store.update_chat(chat["id"], title=derive_title(request.message))
+    conversation = [*_system_message(), *history, {"role": "user", "content": asked}]
 
     recorder = _TurnRecorder()
     try:

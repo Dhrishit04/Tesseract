@@ -87,5 +87,48 @@ class AutomationToggleTests(unittest.TestCase):
         self.assertIn("office__read_document", names)
 
 
+class McpReadOnlyTests(unittest.TestCase):
+    def kind(self, **hints):
+        from types import SimpleNamespace
+
+        from extensions.mcp import McpToolSkill
+        from mcp.types import ToolAnnotations
+
+        tool = SimpleNamespace(name="fetch", title=None, description="Fetch a URL", input_schema=None,
+                               annotations=ToolAnnotations(**hints) if hints else None)
+        return McpToolSkill(None, "web", tool).kind
+
+    def test_a_read_only_tool_that_reaches_the_internet_asks_first(self):
+        self.assertEqual(self.kind(readOnlyHint=True), "change")  # the open-world default, as the Fetch server sends
+        self.assertEqual(self.kind(readOnlyHint=True, openWorldHint=True), "change")
+
+    def test_only_read_only_and_offline_runs_freely(self):
+        self.assertEqual(self.kind(readOnlyHint=True, openWorldHint=False), "read")
+        self.assertEqual(self.kind(), "change")
+
+
+class ReadFileLimitTests(unittest.TestCase):
+    def test_a_big_file_is_cut_and_says_so(self):
+        import asyncio
+        import tempfile
+        from pathlib import Path
+
+        from skills import filesystem
+
+        with tempfile.TemporaryDirectory() as folder:
+            big = Path(folder, "big.txt")
+            big.write_text("é" * filesystem.READ_LIMIT, encoding="utf-8")  # 2 bytes each, so the cut splits a character
+            small = Path(folder, "small.txt")
+            small.write_text("hello", encoding="utf-8")
+            skill = filesystem.FilesystemReadFileSkill()
+            with patch("skills.filesystem.is_allowed", return_value=True):
+                cut = asyncio.run(skill.execute(path=str(big)))
+                whole = asyncio.run(skill.execute(path=str(small)))
+        self.assertTrue(cut.success, cut.error)
+        self.assertEqual(cut.data["content"], "é" * (filesystem.READ_LIMIT // 2))
+        self.assertIn("first 200,000 bytes", cut.data["note"])
+        self.assertEqual(whole.data, {"path": str(small.resolve()), "content": "hello"})
+
+
 if __name__ == "__main__":
     unittest.main()

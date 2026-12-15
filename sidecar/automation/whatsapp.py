@@ -18,6 +18,10 @@ MAX_MESSAGES = 40
 STATUS_ICON = re.compile(r"^(wds-ic-|ic-|status-)", re.I)
 
 
+# pywinauto reads these as keys (~ is Enter, ^ Ctrl, % Alt); braces make each one plain text.
+PYWINAUTO_KEYS = re.compile(r"([{}^%+~()\[\]])")
+
+
 class WhatsAppError(RuntimeError):
     pass
 
@@ -122,7 +126,7 @@ def read_chat(chat: str, limit: int = MAX_MESSAGES) -> dict:
             box[0].click_input()
             searched = True
             box[0].type_keys("^a{BACKSPACE}", set_foreground=False)
-            box[0].type_keys(chat, with_spaces=True, set_foreground=False)
+            box[0].type_keys(PYWINAUTO_KEYS.sub(r"{\1}", chat), with_spaces=True, set_foreground=False)
             rows = _until(lambda: _matching(_chat_grid_or_none(window), wanted), SETTLE_SECONDS)
         if not rows:
             raise WhatsAppError(f"No WhatsApp chat matches {chat!r}.")
