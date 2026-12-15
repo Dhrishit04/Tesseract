@@ -1,6 +1,7 @@
 """Example filesystem skill for testing the skill system."""
 
 import asyncio
+import codecs
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,19 @@ def _workspace_path(path_str: str) -> tuple[Path | None, str | None]:
     if not is_allowed(path):
         return None, denied_message(path)
     return path, None
+
+
+# shortcut: the rest of a bigger file can't be read; add an offset parameter if the model needs more than this.
+READ_LIMIT = 200_000  # bytes, about 50k tokens: more would overflow the model and stall the chat
+
+
+def _head(path: Path) -> tuple[str, bool]:
+    """The file's text up to READ_LIMIT bytes, and whether it was cut there."""
+    with open(path, "rb") as file:
+        data = file.read(READ_LIMIT + 1)
+    cut = len(data) > READ_LIMIT
+    # Strict UTF-8, but a character split by the cut is dropped rather than an error.
+    return codecs.getincrementaldecoder("utf-8")().decode(data[:READ_LIMIT], final=not cut), cut
 
 
 def _search(root_path: Path, pattern: str) -> list[str]:
@@ -82,8 +96,11 @@ class FilesystemReadFileSkill(SkillBase):
             if not path.is_file():
                 return SkillResult.failure(f"Path is not a file: {path}")
 
-            content = path.read_text(encoding="utf-8")
-            return SkillResult.success({"path": str(path), "content": content})
+            content, cut = await asyncio.to_thread(_head, path)
+            result = {"path": str(path), "content": content}
+            if cut:
+                result["note"] = f"Only the first {READ_LIMIT:,} bytes of this {path.stat().st_size:,}-byte file are shown."
+            return SkillResult.success(result)
         except Exception as e:
             return SkillResult.failure(f"Error reading file: {e}")
 

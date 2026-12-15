@@ -247,8 +247,7 @@ class HealthResponse(BaseModel):
 class MessageRequest(BaseModel):
     message: str
     model: str = DEFAULT_MODEL
-    history: list[dict] = []
-    chat_id: Optional[str] = None
+    chat_id: Optional[str] = None  # without one, the model sees only this message; history comes from the saved chat
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -289,10 +288,6 @@ def _system_message() -> list[dict]:
                  "a screenshot with from_screenshot coordinates, or keyboard shortcuts. Say a task can't be done only after those failed, "
                  "and report only what you actually did and saw.")
     return [{"role": "system", "content": " ".join(facts)}]
-
-
-def _conversation(request: MessageRequest) -> list[dict]:
-    return [*_system_message(), *request.history, {"role": "user", "content": request.message}]
 
 
 class _TurnRecorder:
@@ -368,14 +363,14 @@ async def _stream_turn(registry, request: MessageRequest, chat: Optional[dict]) 
     if client is None:
         yield _sse({"error": True, "code": "no_api_key", "message": _no_connection_message(model)})
         return
-    conversation = _conversation(request)
+    history = []
     if chat is not None:
         store = get_chat_store()
         history = store.history(chat["id"])[-HISTORY_LIMIT:]
-        conversation = [*_system_message(), *history, {"role": "user", "content": request.message}]
         store.add_message(chat["id"], "user", request.message)
         if not chat["title"]:
             store.update_chat(chat["id"], title=derive_title(request.message))
+    conversation = [*_system_message(), *history, {"role": "user", "content": request.message}]
 
     recorder = _TurnRecorder()
     try:

@@ -67,7 +67,7 @@ def _describe(error: BaseException) -> str:
 
 
 class McpToolSkill(SkillBase):
-    """One tool of a connected MCP server. readOnlyHint true is read; anything else asks first."""
+    """One tool of a connected MCP server. Read-only and offline (openWorldHint false) is read; anything else asks first."""
 
     def __init__(self, manager: "McpManager", server: str, tool):
         self._manager = manager
@@ -76,7 +76,9 @@ class McpToolSkill(SkillBase):
         self._name = skill_name(server, tool.name)
         self._description = (tool.description or tool.title or tool.name).strip()
         self._parameters = tool.input_schema or {"type": "object", "properties": {}}
-        read_only = bool(tool.annotations and tool.annotations.read_only_hint)
+        hints = tool.annotations
+        # A read-only tool that reaches the internet (the default) could still send data out, so it asks.
+        read_only = bool(hints and hints.read_only_hint and hints.open_world_hint is False)
         self.kind = "read" if read_only else "change"
         self.approval_title = f"Use {tool.title or tool.name} from {server}"
 
